@@ -356,7 +356,8 @@ export function App({ httpsEnabled = false }: { httpsEnabled?: boolean }) {
   // Ink 8 types stdout as a generic writable stream; the TUI only runs on a
   // TTY, so narrow back to read the terminal dimensions.
   const { stdout } = useStdout();
-  const tty = stdout as NodeJS.WriteStream;
+  const tty = stdout as NodeJS.WritableStream &
+    Pick<NodeJS.WriteStream, "rows" | "columns">;
   const [termSize, setTermSize] = useState({
     rows: tty.rows,
     cols: tty.columns,
