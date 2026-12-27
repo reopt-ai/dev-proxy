@@ -101,14 +101,21 @@ function readPeersFile(): Map<string, PeerEntry> {
       if (isValidPeerSubdomain(sub) && isClaim(claim)) {
         // Keep probe state for claims we already know about.
         const prev = peers.get(sub);
-        const unchanged = prev?.target === claim.target;
+        if (
+          prev?.target === claim.target &&
+          prev.since === claim.since &&
+          prev.owner === claim.owner &&
+          prev.device === claim.device
+        ) {
+          next.set(sub, prev);
+          continue;
+        }
         next.set(sub, {
           target: claim.target,
           owner: claim.owner,
           since: claim.since,
           device: claim.device,
-          status: unchanged ? prev.status : "unknown",
-          unreachableSince: unchanged ? prev.unreachableSince : undefined,
+          status: "unknown",
         });
       }
     }
@@ -239,37 +246,40 @@ function probe(target: string): Promise<boolean> {
   });
 }
 
-/** Probe every claim once; drop claims unreachable for longer than PEER_STALE_MS. */
-export async function probePeers(now = Date.now()): Promise<void> {
-  const entries = [...peers.entries()];
-  const changes = await Promise.all(
-    entries.map(async ([sub, entry]): Promise<boolean> => {
-      const reachable = await probe(entry.target);
-      const current = peers.get(sub);
-      // The claim may have been replaced or released while probing.
-      if (current?.target !== entry.target) return false;
-      if (reachable) {
-        if (current.status === "ok" && current.unreachableSince === undefined)
-          return false;
-        current.status = "ok";
-        current.unreachableSince = undefined;
-        return true;
-      }
-      current.unreachableSince ??= now;
-      if (now - current.unreachableSince >= PEER_STALE_MS) {
-        console.warn(
-          `[dev-proxy] Dropping stale peer claim "${sub}" (${entry.owner} → ${entry.target}, unreachable for ${String(Math.round(PEER_STALE_MS / 60_000))}m)`,
-        );
-        peers.delete(sub);
-        writePeersFile();
-        return true;
-      }
-      if (current.status === "unreachable") return false;
-      current.status = "unreachable";
-      return true;
-    }),
-  );
-  if (changes.some(Boolean)) notify();
+async function probeEntries(entries: [string, PeerEntry][], now: number): Promise<void> {
+  const results = await Promise.all(entries.map(([, entry]) => probe(entry.target)));
+  let dropped = false;
+  let changed = false;
+  for (const [i, [sub, entry]] of entries.entries()) {
+    // A re-claim can have the same target but starts a new outage window.
+    if (peers.get(sub) !== entry) continue;
+    if (results[i]) {
+      if (entry.status === "ok") continue;
+      peers.set(sub, { ...entry, status: "ok", unreachableSince: undefined });
+    } else if (now - (entry.unreachableSince ?? now) >= PEER_STALE_MS) {
+      console.warn(
+        `[dev-proxy] Dropping stale peer claim "${sub}" (${entry.owner} → ${entry.target}, unreachable for ${String(Math.round(PEER_STALE_MS / 60_000))}m)`,
+      );
+      peers.delete(sub);
+      dropped = true;
+    } else {
+      if (entry.status === "unreachable") continue;
+      peers.set(sub, { ...entry, status: "unreachable", unreachableSince: now });
+    }
+    changed = true;
+  }
+  if (dropped) writePeersFile();
+  if (changed) notify();
+}
+
+export async function probePeer(sub: string): Promise<void> {
+  const entry = peers.get(sub);
+  if (entry) await probeEntries([[sub, entry]], Date.now());
+}
+
+/** Periodic sweep, with one registry write for all expired claims. */
+export function probePeers(now = Date.now()): Promise<void> {
+  return probeEntries([...peers], now);
 }
 
 export function startPeerProbes(): void {

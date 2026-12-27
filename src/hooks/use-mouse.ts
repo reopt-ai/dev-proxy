@@ -8,7 +8,7 @@ export type MouseEvent =
 const ENABLE_MOUSE = "\x1b[?1000h\x1b[?1006h";
 const DISABLE_MOUSE = "\x1b[?1000l\x1b[?1006l";
 
-// eslint-disable-next-line no-control-regex -- intentional terminal escape sequence matching
+// oxlint-disable-next-line no-control-regex -- intentional terminal escape sequence matching
 const SGR_RE = /\x1b\[<(\d+);(\d+);(\d+)([mM])/g;
 
 function parseSgrEvent(

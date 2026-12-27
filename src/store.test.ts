@@ -124,6 +124,94 @@ describe("dev-proxy store", () => {
     expect(getSelected()?.id).toBe("req-2");
   });
 
+  it("keeps past snapshots immutable with all filters off", () => {
+    toggleHideNoise();
+    const request = makeHttpEvent({ id: "a", url: "/a" });
+    pushHttp(request);
+    const pending = __testing.snapshot();
+    pushHttp({ ...request, statusCode: 200 });
+    const completed = __testing.snapshot();
+    pushWs(makeWsEvent({ id: "b", url: "/b", status: "open" }));
+
+    expect(completed.events).not.toBe(pending.events);
+    expect(pending.events).toEqual([expect.objectContaining({ statusCode: undefined })]);
+    expect(completed.events).toEqual([expect.objectContaining({ statusCode: 200 })]);
+    expect(__testing.snapshot().events).toHaveLength(2);
+  });
+
+  it("follows newly visible errors without jumping back on out-of-order responses", () => {
+    toggleErrorsOnly();
+    const first = makeHttpEvent({ id: "first", url: "/one" });
+    const second = makeHttpEvent({ id: "second", url: "/two" });
+    pushHttp(first);
+    pushHttp(second);
+    expect(getSelected()).toBeUndefined();
+
+    pushHttp({ ...second, statusCode: 500 });
+    expect(getSelected()?.id).toBe("second");
+    pushHttp({ ...first, statusCode: 502 });
+    expect(__testing.snapshot().selectedIndex).toBe(1);
+
+    pushWs(makeWsEvent({ id: "ws", url: "/ws", status: "open" }));
+    expect(getSelected()?.id).toBe("second");
+    pushWs(makeWsEvent({ id: "ws", url: "/ws", status: "error" }));
+    expect(getSelected()?.id).toBe("ws");
+    pushWs(makeWsEvent({ id: "ws", url: "/ws", status: "closed" }));
+    expect(getSelected()?.id).toBe("second");
+  });
+
+  it("keeps a paused selection by ID when older rows leave the buffer", () => {
+    for (let i = 0; i < 150; i++) {
+      pushHttp(
+        makeHttpEvent({ id: String(i), url: i === 1 ? "/favicon.ico?v=1" : "/api" }),
+      );
+    }
+    selectByFilteredIndex(1);
+    expect(getSelected()?.id).toBe("2");
+    pushHttp(makeHttpEvent({ id: "a", url: "/a" }));
+    expect(getSelected()?.id).toBe("2");
+    pushWs(makeWsEvent({ id: "b", url: "/b", status: "open" }));
+    expect(getSelected()?.id).toBe("2");
+    expect(__testing.snapshot().selectedIndex).toBe(0);
+    pushHttp(makeHttpEvent({ id: "c", url: "/c" }));
+    expect(getSelected()).toBeUndefined();
+    expect(getSelectedReplayInfo()).toBeNull();
+  });
+
+  it("does not evict detail for a noise event discarded on arrival", () => {
+    for (let i = 0; i < 150; i++) {
+      pushHttp(makeHttpEvent({ id: String(i), url: "/api" }));
+    }
+    selectByFilteredIndex(100);
+    expect(getSelectedDetail()).not.toBeNull();
+    pushHttp(makeHttpEvent({ id: "noise", url: "/_next/static/app.js" }));
+    expect(getSelectedDetail()).not.toBeNull();
+    toggleHideNoise();
+    expect(__testing.snapshot().events.at(-1)?.id).toBe("149");
+  });
+
+  it("updates the correct request after middle evictions and repeated head shifts", () => {
+    for (let i = 0; i < 150; i++) {
+      pushHttp(makeHttpEvent({ id: String(i), url: i === 60 ? "/_next/x" : "/api" }));
+    }
+    // Evict the noise first, then rotate the entire buffer several times.
+    for (let i = 150; i < 1000; i++) {
+      pushHttp(makeHttpEvent({ id: String(i), url: "/api" }));
+    }
+    setSearchQuery("api");
+    selectByFilteredIndex(45);
+    expect(getSelected()?.id).toBe("895");
+    pushHttp(makeHttpEvent({ id: "895", url: "/api", statusCode: 204 }));
+    expect(getSelected()).toMatchObject({ type: "http", id: "895", statusCode: 204 });
+    expect(__testing.snapshot().events.map((e) => e.id)).toEqual(
+      Array.from({ length: 150 }, (_, i) => String(i + 850)),
+    );
+    clearAll();
+    pushHttp(makeHttpEvent({ id: "895", url: "/again" }));
+    selectFirst();
+    expect(getSelected()?.url).toBe("/again");
+  });
+
   it("notifies selected subscribers when a selected websocket closes", () => {
     vi.useFakeTimers();
 
@@ -755,6 +843,17 @@ describe("isDetailActive / idle timeout", () => {
     setInspectActive(true);
 
     expect(isDetailActive()).toBe(true);
+  });
+
+  it("restarts detail idle on clear only while inspecting", () => {
+    vi.useFakeTimers();
+    clearAll();
+    expect(isDetailActive()).toBe(true);
+    vi.advanceTimersByTime(DETAIL_IDLE_TIMEOUT_MS);
+    expect(isDetailActive()).toBe(false);
+    setInspectActive(false);
+    clearAll();
+    expect(isDetailActive()).toBe(false);
   });
 
   it("returns false after idle timeout expires", () => {

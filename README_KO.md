@@ -156,7 +156,9 @@ export default {
 - 런타임 해석 순서: `dev-proxy.config.mjs` → `dev-proxy.config.js` → `.dev-proxy.json` (`routes`와 `worktreeConfig` 양쪽 모두에 대한 레거시 fallback)
 - CLI가 관리하는 `worktrees` 인스턴스 맵은 항상 `.dev-proxy.worktrees.json`에 저장됩니다. `worktreeConfig`(있는 경우)는 `dev-proxy.config.mjs`의 같은 default export 안에 `routes`와 나란히 두세요 — [Worktree 라우팅](#worktree-라우팅) 참고.
 
-JS 설정은 매번 새로운 Worker에서 상대 경로 import까지 평가한 뒤 Worker를 종료합니다. `routes`와 `worktreeConfig`에는 일반 데이터를 export하고, 설정 평가를 10초 안에 끝내야 합니다. 모듈 전역 상태나 프로세스 변경은 다음 로드에 유지되지 않습니다.
+JS 설정은 매번 새로운 Worker에서 상대 경로 import까지 평가한 뒤 Worker를 종료합니다. `routes`와 `worktreeConfig`에는 일반 데이터를 export하고, 설정 평가를 10초 안에 끝내야 합니다. 모듈 전역 상태나 프로세스 변경은 다음 로드에 유지되지 않습니다. 프로젝트 설정은 최대 4개까지 동시에 평가합니다. 다시 저장하면 이전에 진행 중이던 평가를 취소합니다. 프로젝트 우선순위는 등록 순서를 따릅니다.
+
+HTTP(S) 업스트림 주소별로 요청 64개를 동시에 처리하고, 추가로 256개까지 접수 순서대로 대기시킵니다. 대기열이 가득 차면 즉시 HTTP 503을 반환하고, 연결 제한 시간을 넘기면 HTTP 504를 반환합니다. 연결이 끊기거나 제한 시간을 넘긴 요청은 대기열에서 즉시 제거합니다. WebSocket 업그레이드에는 이 대기열을 적용하지 않습니다.
 
 HTTP 업스트림 요청에는 대기열·연결·TLS 제한(10초)과 요청 본문 전송 후 응답 헤더 대기 제한(60초)이 있으며, 둘 다 `timeouts`로 바꿀 수 있습니다. WebSocket 업그레이드도 같은 연결 제한을 씁니다. 클라이언트가 연결을 끊으면 업스트림 연결도 즉시 정리합니다. 업로드 시간은 헤더 대기 제한에 포함하지 않으며, SSE 같은 응답에는 전체 시간 제한이 없습니다. 응답이 시작된 뒤 업스트림이 실패하면 클라이언트 연결을 끊어서, 잘린 본문이 완전한 응답으로 오인되지 않게 합니다.
 

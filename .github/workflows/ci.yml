@@ -56,3 +56,7 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+      - name: HTTP latency and retained heap smoke test
+        if: matrix.node-version == 24
+        run: pnpm run bench --quick

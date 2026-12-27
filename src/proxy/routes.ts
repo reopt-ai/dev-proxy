@@ -52,6 +52,7 @@ const parsedRoutes = new Map<string, URL>();
 let wildcardTarget: URL | null = null;
 /** `config.domain` as Host headers are compared: lower case, no DNS trailing dot. */
 let trustedDomain = "";
+let trustedSuffix = "";
 let snapshot: RouteSnapshot = {
   domain: "",
   routes: {},
@@ -84,6 +85,7 @@ function buildRoutes(): void {
   parsedRoutes.clear();
   wildcardTarget = null;
   trustedDomain = config.domain.replace(/\.$/, "").toLowerCase();
+  trustedSuffix = `.${trustedDomain}`;
 
   for (const project of config.projects) {
     for (const [subdomain, target] of Object.entries(project.routes)) {
@@ -158,15 +160,19 @@ export interface TargetResult {
 
 /** Lower-case hostname of a Host header without port or DNS trailing dot; null if malformed. */
 function hostnameOf(host: string): string | null {
-  const match = /^([a-z0-9.-]+)(?::([0-9]{1,5}))?$/i.exec(host);
-  if (!match?.[1]) return null;
-  const port = match[2] === undefined ? null : Number(match[2]);
-  if (port !== null && (port < 1 || port > 65535)) return null;
-  return match[1].replace(/\.$/, "").toLowerCase();
+  if (!/^[a-z0-9.-]+(?::[0-9]{1,5})?$/i.test(host)) return null;
+  const colon = host.indexOf(":");
+  if (colon !== -1) {
+    const port = Number(host.slice(colon + 1));
+    if (port < 1 || port > 65535) return null;
+    host = host.slice(0, colon);
+  }
+  return (host.endsWith(".") ? host.slice(0, -1) : host).toLowerCase();
 }
 
 function splitHostname(hostname: string): { app: string; worktree: string | null } {
-  const subdomain = hostname.split(".")[0] ?? hostname;
+  const dot = hostname.indexOf(".");
+  const subdomain = dot === -1 ? hostname : hostname.slice(0, dot);
   const delimIdx = subdomain.indexOf("--");
   if (delimIdx !== -1) {
     return {
@@ -192,10 +198,7 @@ export function getTarget(host: string): TargetResult {
   // A matching first label alone is not authority to reach a local service:
   // an attacker controls the DNS for e.g. `api.attacker.example`.
   const hostname = hostnameOf(host);
-  if (
-    !hostname ||
-    (hostname !== trustedDomain && !hostname.endsWith(`.${trustedDomain}`))
-  ) {
+  if (!hostname || (hostname !== trustedDomain && !hostname.endsWith(trustedSuffix))) {
     return { url: null, worktree: null, peer: null };
   }
   const { app, worktree } = splitHostname(hostname);

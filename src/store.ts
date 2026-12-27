@@ -1,7 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type {
   ProxyRequestEvent,
-  SlimRequestEvent,
   SlimWsEvent,
   SlimEvent,
   RequestDetail,
@@ -19,15 +18,22 @@ type Listener = () => void;
 let events: SlimEvent[] = [];
 const activeWsIds = new Set<string>();
 const detailMap = new Map<string, RequestDetail>();
-// O(1) index lookup by event id
-const indexById = new Map<string, number>();
+// Logical positions do not change when the oldest request leaves the buffer.
+const positionById = new Map<string, number>();
+let headPosition = 0;
+
+function indexOfId(id: string): number {
+  const position = positionById.get(id);
+  return position === undefined ? -1 : position - headPosition;
+}
+
 let selectedIndex = -1;
 let followMode = true;
 let hideNextStatic = true;
 let errorsOnly = false;
 let searchQuery = "";
 let version = 0;
-let eventsRevision = 0;
+let normalizedSearch = "";
 let inspectActive = true;
 
 // ── Detail idle management ───────────────────────────────
@@ -35,6 +41,7 @@ let detailActive = true;
 let detailIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
 function resetDetailIdle() {
+  if (!inspectActive) return;
   detailActive = true;
   if (detailIdleTimer) clearTimeout(detailIdleTimer);
   detailIdleTimer = setTimeout(() => {
@@ -48,13 +55,17 @@ export function isDetailActive(): boolean {
 }
 
 // ── Noise filter ────────────────────────────────────────────
-const NOISE_PREFIXES = ["/_next/", "/_next/webpack-hmr", "/__nextjs"];
+// A request keeps its URL from start to completion. Set order gives us the
+// oldest noise ID without reclassifying every URL on each insertion.
+const noiseIds = new Set<string>();
 const NOISE_RE = /^\/favicon[\w-]*\.\w+$/;
 
 function isNoise(e: SlimEvent): boolean {
   if (e.type === "ws") return false;
-  const path = e.url.split("?")[0] ?? e.url;
-  return NOISE_PREFIXES.some((p) => path.startsWith(p)) || NOISE_RE.test(path);
+  if (e.url.startsWith("/_next/") || e.url.startsWith("/__nextjs")) return true;
+  if (!e.url.startsWith("/favicon")) return false;
+  const query = e.url.indexOf("?");
+  return NOISE_RE.test(query === -1 ? e.url : e.url.slice(0, query));
 }
 
 function isError(e: SlimEvent): boolean {
@@ -62,38 +73,21 @@ function isError(e: SlimEvent): boolean {
   return !!e.error || (e.statusCode !== undefined && e.statusCode >= 400);
 }
 
-// Cached filtered list — invalidated when any filter input changes
+function matchesFilters(e: SlimEvent): boolean {
+  if (hideNextStatic && noiseIds.has(e.id)) return false;
+  if (errorsOnly && !isError(e)) return false;
+  return (
+    !normalizedSearch ||
+    e.url.toLowerCase().includes(normalizedSearch) ||
+    e.method.toLowerCase().includes(normalizedSearch)
+  );
+}
+
 let cachedFiltered: SlimEvent[] | null = null;
-let _fRevision = -1;
-let _fHide: boolean | null = null;
-let _fErrors: boolean | null = null;
-let _fSearch: string | null = null;
 
 function filteredEvents(): SlimEvent[] {
-  if (
-    cachedFiltered &&
-    _fRevision === eventsRevision &&
-    _fHide === hideNextStatic &&
-    _fErrors === errorsOnly &&
-    _fSearch === searchQuery
-  ) {
-    return cachedFiltered;
-  }
-  _fRevision = eventsRevision;
-  _fHide = hideNextStatic;
-  _fErrors = errorsOnly;
-  _fSearch = searchQuery;
-
-  let result = events;
-  if (hideNextStatic) result = result.filter((e) => !isNoise(e));
-  if (errorsOnly) result = result.filter(isError);
-  if (searchQuery) {
-    const q = searchQuery.toLowerCase();
-    result = result.filter(
-      (e) => e.url.toLowerCase().includes(q) || e.method.toLowerCase().includes(q),
-    );
-  }
-  cachedFiltered = result;
+  // Snapshots must never expose the mutable backing array, even with no filters.
+  cachedFiltered ??= events.filter(matchesFilters);
   return cachedFiltered;
 }
 
@@ -102,8 +96,6 @@ const selectedListeners = new Set<Listener>();
 let selectedDirty = false;
 
 // ── Throttled notify ─────────────────────────────────────────
-// Cap re-renders to ~20 fps (50ms). Requests arriving across different
-// event-loop ticks are coalesced into a single React render pass.
 const RENDER_INTERVAL = 100; // ms (~10fps, sufficient for terminal UI)
 let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -130,64 +122,62 @@ function flush() {
   }
 }
 
-function splitEvent(event: ProxyRequestEvent): {
-  slim: SlimRequestEvent;
-  detail: RequestDetail;
-} {
-  const { cookies, query, requestHeaders, responseHeaders, ...slim } = event;
-  return { slim, detail: { cookies, query, requestHeaders, responseHeaders } };
-}
-
-function splitEventSlimOnly(event: ProxyRequestEvent): SlimRequestEvent {
-  const {
-    cookies: _,
-    query: _q,
-    requestHeaders: _rh,
-    responseHeaders: _rs,
-    ...slim
-  } = event;
-  return slim;
-}
-
-/** Evict oldest events when over capacity. Noise is evicted first, then oldest non-noise. */
-function evictExcess() {
-  if (events.length <= MAX_EVENTS) return;
-  const excess = events.length - MAX_EVENTS;
-  const removeIds: string[] = [];
-
-  for (const e of events) {
-    if (removeIds.length >= excess) break;
-    if (isNoise(e)) removeIds.push(e.id);
-  }
-  if (removeIds.length < excess) {
-    const removeSet = new Set(removeIds);
-    for (const e of events) {
-      if (removeIds.length >= excess) break;
-      if (!removeSet.has(e.id)) removeIds.push(e.id);
+function evictOldest() {
+  const id =
+    (noiseIds.size ? noiseIds.values().next().value : undefined) ?? events[0]?.id;
+  if (id === undefined) return;
+  const index = indexOfId(id);
+  if (index < 0) return;
+  noiseIds.delete(id);
+  detailMap.delete(id);
+  activeWsIds.delete(id);
+  positionById.delete(id);
+  if (index === 0) {
+    events.shift();
+    headPosition++;
+  } else {
+    // Only removing noise from the middle changes the positions after it.
+    events.splice(index, 1);
+    for (let i = index; i < events.length; i++) {
+      positionById.set((events[i] as SlimEvent).id, headPosition + i);
     }
   }
 
-  const toRemove = new Set(removeIds);
-  for (const id of toRemove) {
-    detailMap.delete(id);
-    indexById.delete(id);
-    activeWsIds.delete(id);
-  }
-  // In-place compaction: avoid events.filter() + rebuild
-  let writeIdx = 0;
-  // eslint-disable-next-line @typescript-eslint/prefer-for-of -- in-place compaction needs writeIdx
-  for (let i = 0; i < events.length; i++) {
-    const ev = events[i] as SlimEvent;
-    if (!toRemove.has(ev.id)) {
-      events[writeIdx] = ev;
-      indexById.set(ev.id, writeIdx);
-      writeIdx++;
+  // Keep a paused selection on the same request. A removed selection must
+  // never silently point replay or curl at a different request.
+  if (selectedIndex === index) selectedIndex = -1;
+  else if (selectedIndex > index) selectedIndex--;
+}
+
+function upsertEvent(event: SlimEvent): boolean {
+  const previous = events[selectedIndex];
+  let index = indexOfId(event.id);
+  if (index === -1) {
+    const noise = isNoise(event);
+    if (events.length === MAX_EVENTS) {
+      // The incoming event would itself be the oldest noise. Do not let
+      // its detail displace a retained request in the smaller detail map.
+      if (noise && noiseIds.size === 0) return false;
+      evictOldest();
     }
+    index = events.length;
+    positionById.set(event.id, headPosition + index);
+    if (noise) noiseIds.add(event.id);
   }
-  events.length = writeIdx;
-  // The events array was compacted in place — invalidate the filtered cache
-  // explicitly rather than relying on the caller's revision-bump ordering.
+  events[index] = event;
   cachedFiltered = null;
+
+  // Completions can enter or leave the error filter out of arrival order.
+  // Only a lost selection requires looking back through the entire buffer.
+  if (index === selectedIndex && !matchesFilters(event)) selectedIndex = -1;
+  if (followMode) {
+    if (index > selectedIndex && matchesFilters(event)) selectedIndex = index;
+    else if (selectedIndex === -1 && previous) {
+      selectedIndex = events.findLastIndex(matchesFilters);
+    }
+  }
+  if (previous !== events[selectedIndex]) selectedDirty = true;
+  return true;
 }
 
 function shellQuote(value: string): string {
@@ -195,70 +185,26 @@ function shellQuote(value: string): string {
 }
 
 export function pushHttp(event: ProxyRequestEvent) {
-  eventsRevision++;
-  let slim: SlimRequestEvent;
-  let detail: RequestDetail | null;
-  // Collect detail when active, OR when this id already has a detail entry —
-  // otherwise a request that started while active loses its response headers
-  // when its `request:complete` arrives after the idle timeout.
+  const { cookies, query, requestHeaders, responseHeaders, ...slim } = event;
+  if (!upsertEvent(slim)) return;
+
+  // A request started while active still needs its response headers if it
+  // finishes after the idle timeout.
   if (detailActive || detailMap.has(event.id)) {
-    const split = splitEvent(event);
-    slim = split.slim;
-    detail = split.detail;
-  } else {
-    slim = splitEventSlimOnly(event);
-    detail = null;
-  }
-  const prevSelectedId = events[selectedIndex]?.id;
-
-  const existingIdx = indexById.get(slim.id);
-  if (existingIdx !== undefined) {
-    // Mutable in-place update — snapshot correctness handled by version bump
-    events[existingIdx] = slim;
-    cachedFiltered = null;
-  } else {
-    events.push(slim);
-    indexById.set(slim.id, events.length - 1);
-    evictExcess();
-
-    if (followMode) {
-      const filtered = filteredEvents();
-      const last = filtered[filtered.length - 1];
-      if (last) {
-        selectedIndex = indexById.get(last.id) ?? -1;
-      }
-    }
-  }
-
-  // LRU detail: skip entirely when idle (no user interaction)
-  if (detail) {
-    detailMap.delete(slim.id);
-    detailMap.set(slim.id, detail);
+    detailMap.delete(event.id);
+    detailMap.set(event.id, { cookies, query, requestHeaders, responseHeaders });
     if (detailMap.size > MAX_DETAIL) {
-      const iter = detailMap.keys();
-      while (detailMap.size > MAX_DETAIL) {
-        const { value, done } = iter.next();
-        if (done) break;
-        detailMap.delete(value);
+      const oldest = detailMap.keys().next().value;
+      if (oldest !== undefined) {
+        detailMap.delete(oldest);
+        if (oldest === events[selectedIndex]?.id) selectedDirty = true;
       }
     }
   }
-
-  const nextSelected = events[selectedIndex];
-  const nextSelectedId = nextSelected?.id;
-  const selectedChanged = prevSelectedId !== nextSelectedId;
-  const selectedUpdated = prevSelectedId === slim.id;
-  const selectedEvicted =
-    nextSelected?.type === "http" ? !detailMap.has(nextSelected.id) : false;
-  if (selectedChanged || selectedUpdated || selectedEvicted) {
-    selectedDirty = true;
-  }
-
   notify();
 }
 
 export function pushWs(event: ProxyWsEvent) {
-  eventsRevision++;
   const slimWs: SlimWsEvent = {
     id: event.id,
     type: "ws",
@@ -272,39 +218,11 @@ export function pushWs(event: ProxyWsEvent) {
     duration: event.duration,
     error: event.error,
   };
-  const prevSelectedId = events[selectedIndex]?.id;
-
-  // Update unified events list
-  const existingIdx = indexById.get(slimWs.id);
-  if (existingIdx !== undefined) {
-    // Mutable in-place update for close/error
-    events[existingIdx] = slimWs;
-    cachedFiltered = null;
-  } else {
-    events.push(slimWs);
-    indexById.set(slimWs.id, events.length - 1);
-    evictExcess();
-
-    if (followMode) {
-      const filtered = filteredEvents();
-      const last = filtered[filtered.length - 1];
-      if (last) {
-        selectedIndex = indexById.get(last.id) ?? -1;
-      }
-    }
-  }
-
+  upsertEvent(slimWs);
   if (event.status === "open") {
     activeWsIds.add(event.id);
   } else {
     activeWsIds.delete(event.id);
-  }
-
-  const nextSelectedId = events[selectedIndex]?.id;
-  const selectedChanged = prevSelectedId !== nextSelectedId;
-  const selectedUpdated = prevSelectedId === slimWs.id;
-  if (selectedChanged || selectedUpdated) {
-    selectedDirty = true;
   }
 
   notify();
@@ -314,7 +232,7 @@ export function pushWs(event: ProxyWsEvent) {
 function rawIndexOf(filtered: SlimEvent[], filteredIdx: number): number {
   const event = filtered[filteredIdx];
   if (!event) return -1;
-  return indexById.get(event.id) ?? -1;
+  return indexOfId(event.id);
 }
 
 // Synchronous flush for user interactions — no deferred rendering for keystrokes.
@@ -429,6 +347,7 @@ export function toggleFollow() {
 
 export function toggleHideNoise() {
   hideNextStatic = !hideNextStatic;
+  cachedFiltered = null;
   // Reset selection to avoid pointing at a now-invisible item
   const filtered = filteredEvents();
   if (filtered.length > 0) {
@@ -441,6 +360,7 @@ export function toggleHideNoise() {
 
 export function toggleErrorsOnly() {
   errorsOnly = !errorsOnly;
+  cachedFiltered = null;
   const filtered = filteredEvents();
   if (filtered.length > 0) {
     selectedIndex = rawIndexOf(filtered, filtered.length - 1);
@@ -452,6 +372,7 @@ export function toggleErrorsOnly() {
 
 export function setSearchQuery(q: string) {
   searchQuery = q;
+  normalizedSearch = q.toLowerCase();
   cachedFiltered = null;
   const filtered = filteredEvents();
   if (filtered.length > 0) {
@@ -470,19 +391,17 @@ export function clearAll() {
   events = [];
   activeWsIds.clear();
   detailMap.clear();
-  indexById.clear();
+  positionById.clear();
+  headPosition = 0;
   cachedFiltered = null;
-  eventsRevision = 0;
+  noiseIds.clear();
+  normalizedSearch = "";
   selectedIndex = -1;
   followMode = true;
   hideNextStatic = true;
   errorsOnly = false;
   searchQuery = "";
-  if (detailIdleTimer) {
-    clearTimeout(detailIdleTimer);
-    detailIdleTimer = null;
-  }
-  detailActive = true;
+  resetDetailIdle();
   notifySync();
 }
 
@@ -502,7 +421,7 @@ interface StoreSnapshot {
 let cachedSnapshot: StoreSnapshot | null = null;
 let cachedVersion = -1;
 
-function getSnapshot(): StoreSnapshot {
+export function getSnapshot(): StoreSnapshot {
   if (cachedVersion !== version) {
     const filtered = filteredEvents();
     // Map raw selectedIndex to filtered index (same object refs → indexOf works)
@@ -625,20 +544,18 @@ export const __testing = {
     events = [];
     activeWsIds.clear();
     detailMap.clear();
-    indexById.clear();
+    positionById.clear();
+    headPosition = 0;
     selectedIndex = -1;
     followMode = true;
     hideNextStatic = true;
     errorsOnly = false;
     searchQuery = "";
     version = 0;
-    eventsRevision = 0;
+    noiseIds.clear();
+    normalizedSearch = "";
     inspectActive = true;
     cachedFiltered = null;
-    _fRevision = -1;
-    _fHide = null;
-    _fErrors = null;
-    _fSearch = null;
     cachedSnapshot = null;
     cachedVersion = -1;
     selectedDirty = false;

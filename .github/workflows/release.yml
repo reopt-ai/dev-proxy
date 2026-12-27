@@ -35,7 +35,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
-          node-version: 22
+          # semantic-release 26 requires Node >=26.13. CI still covers 22 and 24.
+          node-version: "^26.13.0"
           cache: pnpm
           registry-url: https://registry.npmjs.org
 

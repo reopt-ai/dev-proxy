@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from "react";
 import { Box, Text } from "ink";
 import { useSelected, useSelectedDetail } from "../store.js";
 import type { SlimEvent } from "../store.js";
-import type { RequestDetail } from "../proxy/types.js";
+import { createDetailLayout, type DetailRow } from "../utils/detail-layout.js";
 import {
   formatTime,
   formatDuration,
@@ -20,129 +20,35 @@ const PADDING_X = 1;
 // summary(3) + marginBottom(1) + separator(1)
 const DETAIL_RESERVED = 5;
 
-type Line = React.ReactNode;
-
-function buildDetailLines(
-  detail: RequestDetail | null,
-  nameMax: number,
-  valueMax: number,
-): Line[] {
-  const lines: Line[] = [];
-  const pushPlain = (text: React.ReactNode) => {
-    lines.push(<Box key={`l-${lines.length}`}>{text}</Box>);
-  };
-  const blank = () => {
-    pushPlain(<Text> </Text>);
-  };
-
-  if (!detail) {
-    pushPlain(
-      <Text color={palette.muted} italic>
-        Detail expired (only last 50 requests retained)
-      </Text>,
-    );
-    return lines;
-  }
-
-  const renderEntries = (entries: [string, string | string[]][], sep: string) => {
-    if (entries.length === 0) {
-      pushPlain(
+function renderDetailRow(row: DetailRow, nameMax: number, valueMax: number) {
+  switch (row.kind) {
+    case "title":
+      return (
+        <>
+          <Text color={row.color} bold>
+            {row.text}
+          </Text>
+          <Text color={palette.muted}> ({row.count})</Text>
+        </>
+      );
+    case "entry":
+      return (
+        <>
+          <Text color={palette.accent}> {truncate(row.name, nameMax)}</Text>
+          <Text color={palette.subtle}>{row.separator}</Text>
+          <Text color={palette.dim}>{truncate(row.value, valueMax)}</Text>
+        </>
+      );
+    case "note":
+      return (
         <Text color={palette.muted} italic>
           {" "}
-          (empty)
-        </Text>,
+          {row.text}
+        </Text>
       );
-      return;
-    }
-    for (const [name, value] of entries) {
-      const display = Array.isArray(value) ? value.join(", ") : value;
-      pushPlain(
-        <>
-          <Text color={palette.accent}> {truncate(name, nameMax)}</Text>
-          <Text color={palette.subtle}>{sep}</Text>
-          <Text color={palette.dim}>{truncate(display, valueMax)}</Text>
-        </>,
-      );
-    }
-  };
-
-  // Request Headers
-  const reqEntries = Object.entries(detail.requestHeaders);
-  pushPlain(
-    <>
-      <Text color={palette.success} bold>
-        {"\u25B2"} Request Headers
-      </Text>
-      <Text color={palette.muted}> ({reqEntries.length})</Text>
-    </>,
-  );
-  renderEntries(reqEntries, ": ");
-  blank();
-
-  // Response Headers
-  const resEntries = Object.entries(detail.responseHeaders);
-  const hasResponse = resEntries.length > 0;
-  pushPlain(
-    <>
-      <Text color={palette.accent} bold>
-        {"\u25BC"} Response Headers
-      </Text>
-      <Text color={palette.muted}>
-        {" "}
-        {hasResponse ? `(${resEntries.length})` : "(pending)"}
-      </Text>
-    </>,
-  );
-  if (hasResponse) {
-    renderEntries(resEntries, ": ");
-  } else {
-    pushPlain(
-      <Text color={palette.muted} italic>
-        {" "}
-        (awaiting response)
-      </Text>,
-    );
+    case "blank":
+      return <Text> </Text>;
   }
-  blank();
-
-  // Cookies
-  const cookieEntries = Object.entries(detail.cookies);
-  pushPlain(
-    <>
-      <Text color={palette.warning} bold>
-        {"\u25CF"} Cookies
-      </Text>
-      <Text color={palette.muted}> ({cookieEntries.length})</Text>
-    </>,
-  );
-  renderEntries(cookieEntries, " = ");
-  blank();
-
-  // Query
-  const queryEntries = Object.entries(detail.query);
-  pushPlain(
-    <>
-      <Text color={palette.info} bold>
-        {"\u25CF"} Query
-      </Text>
-      <Text color={palette.muted}> ({queryEntries.length})</Text>
-    </>,
-  );
-  renderEntries(queryEntries, " = ");
-
-  return lines;
-}
-
-function buildWsDetailLines(): Line[] {
-  const lines: Line[] = [];
-  lines.push(
-    <Box key="ws-note">
-      <Text color={palette.muted} italic>
-        (WebSocket — no headers/body captured)
-      </Text>
-    </Box>,
-  );
-  return lines;
 }
 
 function PanelEmpty({ active, height }: { active: boolean; height: number }) {
@@ -307,13 +213,30 @@ export function DetailPanel({
 
   const availableRows = Math.max(1, innerHeight - DETAIL_RESERVED);
   const isWs = event?.type === "ws";
-  const lines = React.useMemo(
-    () => (isWs ? buildWsDetailLines() : buildDetailLines(detail, nameMax, valueMax)),
-    [isWs, detail, nameMax, valueMax],
+  const layout = React.useMemo(
+    () => (detail && !isWs ? createDetailLayout(detail) : null),
+    [detail, isWs],
   );
-  const totalLines = lines.length;
-  const maxScroll = Math.max(0, totalLines - availableRows);
-  const clampedOffset = Math.min(scrollOffset, maxScroll);
+  const maxScroll = Math.max(0, (layout?.totalLines ?? 1) - availableRows);
+  const clampedOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
+  const lines = React.useMemo(() => {
+    if (!layout) {
+      return (
+        <Box>
+          <Text color={palette.muted} italic>
+            {isWs
+              ? "(WebSocket — no headers/body captured)"
+              : "Detail expired (only last 50 requests retained)"}
+          </Text>
+        </Box>
+      );
+    }
+    return layout
+      .visibleRows(clampedOffset, availableRows)
+      .map((row, i) => (
+        <Box key={clampedOffset + i}>{renderDetailRow(row, nameMax, valueMax)}</Box>
+      ));
+  }, [layout, isWs, clampedOffset, availableRows, nameMax, valueMax]);
 
   // Sync clamped value back to parent after paint (avoids flicker from render-time setState)
   useEffect(() => {
@@ -321,10 +244,6 @@ export function DetailPanel({
       onScrollChange(() => maxScroll);
     }
   }, [scrollOffset, maxScroll, onScrollChange]);
-
-  // When the event changes, the parent's onSelectionChange resets scrollOffset to 0.
-  // clampedOffset will be 0 on the subsequent render.
-  const displayOffset = clampedOffset;
 
   if (!event) return <PanelEmpty active={active} height={panelHeight} />;
 
@@ -349,7 +268,7 @@ export function DetailPanel({
 
       {/* Scrollable detail lines */}
       <Box height={availableRows} flexDirection="column">
-        {lines.slice(displayOffset, displayOffset + availableRows)}
+        {lines}
       </Box>
     </Box>
   );

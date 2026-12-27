@@ -12,7 +12,7 @@ pnpm proxy:src          # Run proxy from source via tsx (dev mode)
 pnpm proxy              # Build then run from dist/
 pnpm test               # Run vitest
 pnpm test -- -t "name"  # Run a single test by name
-pnpm lint:fix           # Auto-fix ESLint issues
+pnpm lint:fix           # Auto-fix Oxlint issues
 pnpm format             # Auto-fix Prettier formatting
 ```
 
@@ -49,7 +49,7 @@ Split happens at store ingress (`pushHttp`/`pushWs`). Events are immutable after
 - **Slim/detail split is non-negotiable** — do not merge them or store full headers in the events array.
 - **`selectedIndex` is raw index, not filtered** — snapshot maps it to `filteredIndex` at render time.
 - **Noise eviction order** — when MAX_EVENTS exceeded, oldest noise (`/_next/*`, `favicon`) is removed before real requests.
-- **Type imports required** — `import type { Foo }` enforced by ESLint; plain import of type-only symbols will fail lint.
+- **Type imports required** — Oxlint enforces type-only imports, including inline `type` specifiers.
 - **ESM only** — `"type": "module"`, all imports need `.js` extensions, no `require()`.
 - **Never `git push` autonomously** — commit is fine, but push must be explicitly requested by the user.
 - **Never manually version, tag, or publish** — semantic-release handles git tags, npm publish, and GitHub releases automatically on push to main. Do not edit these manually.

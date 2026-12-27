@@ -602,7 +602,7 @@ function Doctor() {
         checkPeersSection(),
         checkWorktreePorts(config.projects),
       ]);
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- mutated in cleanup
+      // oxlint-disable-next-line typescript/no-unnecessary-condition -- mutated in cleanup
       if (!cancelled) {
         setAsyncChecks({
           dns: dnsResults,

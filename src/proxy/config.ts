@@ -165,20 +165,29 @@ const CONFIG_WORKER = new URL(
 type ConfigWorkerResult =
   { ok: true; config: RawJsConfig } | { ok: false; error: string };
 
+const MAX_CONFIG_WORKERS = 4;
+
 async function loadJsConfig(
   filePath: string,
   timeoutMs = 10_000,
+  signal?: AbortSignal,
 ): Promise<RawJsConfig | null> {
   let worker: Worker | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
+  let cancel: (() => void) | undefined;
   try {
+    if (signal?.aborted) return null;
     worker = new Worker(CONFIG_WORKER, {
       workerData: pathToFileURL(filePath).href,
       // Configs are plain JS; do not copy the CLI's TS loader or test-runner flags.
       execArgv: [],
     });
     const activeWorker = worker;
-    return await new Promise<RawJsConfig>((resolve, reject) => {
+    return await new Promise<RawJsConfig | null>((resolve, reject) => {
+      cancel = () => {
+        resolve(null);
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
       deadline = setTimeout(() => {
         reject(new Error("config evaluation timed out"));
       }, timeoutMs);
@@ -197,6 +206,7 @@ async function loadJsConfig(
     console.error(`[dev-proxy] Failed to load ${filePath}: ${(err as Error).message}`);
     return null;
   } finally {
+    if (cancel) signal?.removeEventListener("abort", cancel);
     if (deadline) clearTimeout(deadline);
     // Await termination even when a config creates timers or fails to load.
     await worker?.terminate();
@@ -222,13 +232,16 @@ function loadLegacyWorktreeConfig(projectDir: string): unknown {
   return legacyRaw?.worktreeConfig;
 }
 
-async function loadProjectConfig(projectDir: string): Promise<ProjectConfig | null> {
+async function loadProjectConfig(
+  projectDir: string,
+  signal?: AbortSignal,
+): Promise<ProjectConfig | null> {
   const resolution = resolveProjectConfigFile(projectDir);
   if (!resolution) return null;
 
   if (resolution.type === "js") {
-    const jsConfig = await loadJsConfig(resolution.path);
-    if (!jsConfig) return null;
+    const jsConfig = await loadJsConfig(resolution.path, undefined, signal);
+    if (!jsConfig || signal?.aborted) return null;
 
     return {
       path: projectDir,
@@ -255,7 +268,7 @@ async function loadProjectConfig(projectDir: string): Promise<ProjectConfig | nu
 
 // ── Main loader ──────────────────────────────────────────────
 
-async function loadConfig(): Promise<ResolvedConfig> {
+async function loadConfig(signal?: AbortSignal): Promise<ResolvedConfig> {
   const global = (loadJson(GLOBAL_CONFIG_PATH) as RawGlobalConfig | null) ?? {};
 
   const domain = global.domain ?? "localhost";
@@ -275,15 +288,25 @@ async function loadConfig(): Promise<ResolvedConfig> {
   const dirs = (global.projects ?? []).map((projectDir) =>
     isAbsolute(projectDir) ? projectDir : resolve(CONFIG_DIR, projectDir),
   );
-  // Each JS config pays for a Worker; evaluate them concurrently. Order is kept
-  // because the first project to register a subdomain wins.
-  const loaded = await Promise.all(dirs.map((dir) => loadProjectConfig(dir)));
+  // Each JS project needs a separate Worker. Refill each slot independently
+  // and preserve registration order because the first matching project wins.
+  const loaded: (ProjectConfig | null)[] = [];
+  const pending = dirs.entries();
+  async function drainQueue() {
+    for (const [i, dir] of pending) {
+      if (signal?.aborted) return;
+      loaded[i] = await loadProjectConfig(dir, signal);
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(dirs.length, MAX_CONFIG_WORKERS) }, drainQueue),
+  );
   const projects: ProjectConfig[] = [];
   dirs.forEach((dir, i) => {
     const project = loaded[i];
     if (project) {
       projects.push(project);
-    } else {
+    } else if (!signal?.aborted) {
       console.error(
         `[dev-proxy] Project ${dir}: no config found (tried ${JS_CONFIG_NAMES.join(", ")}, ${PROJECT_CONFIG_NAME}, ${PROJECT_WORKTREES_NAME})`,
       );
@@ -295,18 +318,31 @@ async function loadConfig(): Promise<ResolvedConfig> {
 
 export let config = await loadConfig();
 
-let reloadGeneration = 0;
+let latestReload: AbortController | undefined;
+let runningReload: Promise<ResolvedConfig> | undefined;
 
 /**
- * Re-read all config files and replace the live config singleton. A save
- * during a slow evaluation starts another reload; only the newest one may
- * apply, or a stale result (e.g. a timed-out config) would win last.
+ * Stop superseded evaluations before starting new workers. Saves arriving
+ * during worker shutdown share that wait and only the newest starts a load.
  */
 export async function reloadConfig(): Promise<ResolvedConfig> {
-  const generation = ++reloadGeneration;
-  const next = await loadConfig();
-  if (generation === reloadGeneration) config = next;
-  return config;
+  latestReload?.abort();
+  latestReload = new AbortController();
+  const { signal } = latestReload;
+  if (runningReload) {
+    // The original caller handles any load error. A later save can fix it.
+    await Promise.allSettled([runningReload]);
+    if (signal.aborted) return config;
+  }
+  try {
+    runningReload = loadConfig(signal);
+    const next = await runningReload;
+    if (!signal.aborted) config = next;
+    return config;
+  } finally {
+    runningReload = undefined;
+    if (!signal.aborted) latestReload = undefined;
+  }
 }
 
 export const __testing = {

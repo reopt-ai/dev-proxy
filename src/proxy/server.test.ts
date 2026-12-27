@@ -1,6 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import tls from "node:tls";
 import { EventEmitter, once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { PassThrough } from "node:stream";
@@ -231,6 +232,24 @@ describe("upstream request lifecycle", () => {
     expect(await res.text()).toContain("timed out");
   });
 
+  it("skips connection timers on reused sockets while keeping response deadlines", async () => {
+    const target = http.createServer((_req, res) => res.end("ok"));
+    const connections = vi.fn();
+    target.on("connection", connections);
+    const port = await listen(target);
+    const timeouts = { connectMs: 12_345, responseHeadersMs: 23_456 };
+    const proxyPort = await startProxy(`http://127.0.0.1:${port}`, timeouts);
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    for (let i = 0; i < 3; i++) {
+      const res = await fetch(`http://127.0.0.1:${proxyPort}`);
+      expect(await res.text()).toBe("ok");
+    }
+    expect(connections).toHaveBeenCalledTimes(1);
+    const deadlines = timer.mock.calls.map(([, ms]) => ms);
+    expect(deadlines.filter((ms) => ms === timeouts.connectMs)).toHaveLength(1);
+    expect(deadlines.filter((ms) => ms === timeouts.responseHeadersMs)).toHaveLength(3);
+  });
+
   it("returns 504 while queued behind a streaming response without waiting for a socket", async () => {
     let arrived = 0;
     const port = await listen(
@@ -263,9 +282,98 @@ describe("upstream request lifecycle", () => {
       expect(await res.text()).toContain("connection timed out");
       expect(arrived).toBe(1);
       expect(stream.complete).toBe(false);
+      // A timed-out request must not be retained until the stream ends.
+      expect(Object.values(agent.requests).flat()).toHaveLength(0);
+      expect(__testing.originPools.get(target)?.waiting?.size).toBe(0);
     } finally {
       agent.maxSockets = maxSockets;
     }
+  });
+
+  it("cancels disconnected waiters and forwards queued uploads in order after failures", async () => {
+    const arrivals: string[] = [];
+    const port = await listen(
+      http.createServer((req, res) => {
+        arrivals.push(req.url ?? "");
+        if (req.url === "/stream") {
+          res.write("data: connected\n\n");
+        } else if (req.url === "/fail") {
+          req.socket.destroy();
+        } else {
+          req.pipe(res);
+        }
+      }),
+    );
+    const target = `http://127.0.0.1:${port}`;
+    const agent = requestTransport(new URL(target)).agent;
+    const maxSockets = agent.maxSockets;
+    agent.maxSockets = 1;
+    try {
+      const proxyPort = await startProxy(target, {
+        connectMs: null,
+        responseHeadersMs: 1000,
+      });
+      const waitForQueue = (count: number) =>
+        vi.waitFor(() => {
+          expect(__testing.originPools.get(target)?.waiting?.size).toBe(count);
+        });
+      const first = request(proxyPort, "/stream");
+      const response = once(first, "response");
+      first.end();
+      const [stream] = (await response) as [http.IncomingMessage];
+      stream.resume();
+
+      const cancelled = request(proxyPort, "/cancelled");
+      cancelled.end();
+      await waitForQueue(1);
+      cancelled.destroy();
+      await waitForQueue(0);
+
+      const base = `http://127.0.0.1:${proxyPort}`;
+      const failed = fetch(base + "/fail");
+      await waitForQueue(1);
+      const upload = fetch(base + "/upload", { method: "POST", body: "intact" });
+      await waitForQueue(2);
+      const last = fetch(base + "/last");
+      await waitForQueue(3);
+      first.destroy();
+
+      expect((await failed).status).toBe(502);
+      expect(await (await upload).text()).toBe("intact");
+      expect((await last).status).toBe(200);
+      expect(arrivals).toEqual(["/stream", "/fail", "/upload", "/last"]);
+      await vi.waitFor(() => {
+        expect(__testing.originPools.has(target)).toBe(false);
+      });
+    } finally {
+      agent.maxSockets = maxSockets;
+    }
+  });
+
+  it("bounds each origin's queue and cancels its waiters on shutdown", async () => {
+    const origin = "http://queue.test";
+    const pool = __testing.poolFor(origin);
+    const active = new PassThrough();
+    const start = vi.fn(() => active as unknown as http.ClientRequest);
+    const fail = vi.fn();
+    pool.schedule(1, start, fail);
+    for (let i = 0; i < __testing.MAX_WAITING_PER_ORIGIN; i++) {
+      pool.schedule(1, start, fail);
+    }
+    expect(fail).not.toHaveBeenCalled();
+    expect(__testing.poolFor("ws://queue.test")).toBe(pool);
+    pool.schedule(1, start, fail);
+    expect(fail).toHaveBeenCalledWith(new Error("upstream queue full"), 503);
+    expect(pool.waiting?.size).toBe(__testing.MAX_WAITING_PER_ORIGIN);
+
+    destroyAgents();
+    expect(pool.waiting?.size).toBe(0);
+    expect(fail).toHaveBeenCalledTimes(__testing.MAX_WAITING_PER_ORIGIN + 1);
+    const closed = once(active, "close");
+    active.destroy();
+    await closed;
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(__testing.originPools.has(origin)).toBe(false);
   });
 
   it("bounds a stalled TLS handshake separately from response headers", async () => {
@@ -479,8 +587,8 @@ describe("escapeHtml", () => {
   });
 });
 
-describe("stripHopByHopHeaders", () => {
-  const { stripHopByHopHeaders } = __testing;
+describe("forwardHeaders", () => {
+  const { forwardHeaders } = __testing;
 
   it("removes standard hop-by-hop headers", () => {
     const headers = {
@@ -492,8 +600,7 @@ describe("stripHopByHopHeaders", () => {
       te: "trailers",
       "content-type": "application/json",
     };
-    stripHopByHopHeaders(headers);
-    expect(headers).toEqual({
+    expect(forwardHeaders(headers)).toEqual({
       host: "example.com",
       "content-type": "application/json",
     });
@@ -501,18 +608,31 @@ describe("stripHopByHopHeaders", () => {
 
   it("removes headers named in the Connection header", () => {
     const headers = {
-      connection: "x-custom, close",
+      connection: " X-Custom, close",
       "x-custom": "value",
       "x-keep": "keep",
     };
-    stripHopByHopHeaders(headers);
-    expect(headers).toEqual({ "x-keep": "keep" });
+    expect(forwardHeaders(headers)).toEqual({ "x-keep": "keep" });
   });
 
   it("leaves a header object without hop-by-hop entries untouched", () => {
     const headers = { host: "example.com", accept: "*/*" };
-    stripHopByHopHeaders(headers);
-    expect(headers).toEqual({ host: "example.com", accept: "*/*" });
+    expect(forwardHeaders(headers)).toEqual({ host: "example.com", accept: "*/*" });
+  });
+
+  it("preserves original headers for inspection when rewriting forwarded fields", () => {
+    const headers = Object.freeze({
+      host: "feat--app.test.dev",
+      connection: "keep-alive",
+      "x-forwarded-for": "client",
+      "x-forwarded-host": "somewhere.test.dev",
+      "x-forwarded-proto": "https",
+      "x-keep": ["one", "two"],
+    });
+    const outgoing = forwardHeaders(headers);
+    expect(outgoing).toEqual({ host: headers.host, "x-keep": ["one", "two"] });
+    outgoing.host = "app.test.dev";
+    expect(headers.host).toBe("feat--app.test.dev");
   });
 });
 
@@ -534,6 +654,13 @@ describe("parseCookies", () => {
 
   it("handles values with equals signs", () => {
     expect(parseCookies("token=a=b=c")).toEqual({ token: "a=b=c" });
+  });
+
+  it("keeps bare flags, ignores empty pairs and lets the last value win", () => {
+    expect(parseCookies("a=first; flag;;=ignored; a=second==;")).toEqual({
+      a: "second==",
+      flag: "",
+    });
   });
 
   it("handles empty value", () => {
@@ -648,6 +775,27 @@ describe("normalizeTargetProtocol", () => {
   it("maps wss: to https:", () => {
     expect(normalizeTargetProtocol("wss:")).toBe("https:");
   });
+});
+
+describe("connectToTarget", () => {
+  it.each([
+    ["localhost", "localhost", "localhost"],
+    ["127.0.0.1", "127.0.0.1", undefined],
+    ["[::1]", "::1", undefined],
+  ] as const)(
+    "uses SNI only for DNS names when connecting to %s",
+    (name, host, servername) => {
+      const socket = new tls.TLSSocket(new net.Socket());
+      const connect = vi.spyOn(tls, "connect").mockReturnValue(socket);
+      const onConnect = vi.fn();
+      __testing.connectToTarget(new URL(`wss://${name}:8443`), onConnect);
+      socket.destroy();
+      expect(connect).toHaveBeenCalledWith(
+        expect.objectContaining({ host, port: 8443, servername }),
+        onConnect,
+      );
+    },
+  );
 });
 
 describe("targetPort", () => {

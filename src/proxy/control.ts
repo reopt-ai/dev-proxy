@@ -2,13 +2,7 @@ import type http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import { config } from "./config.js";
-import {
-  claimPeer,
-  listPeers,
-  probePeers,
-  releasePeer,
-  type PeerEntry,
-} from "./peers.js";
+import { claimPeer, listPeers, probePeer, releasePeer, type PeerEntry } from "./peers.js";
 import { deviceIdForToken, pairCode, pairingStatus, requestPairing } from "./pairing.js";
 import { isLoopbackAddress, plainAddress } from "./network.js";
 
@@ -222,7 +216,7 @@ export function createControlHandler(
             return;
           }
           // Probe right away so `peer list` does not show "unknown" for 30s.
-          void probePeers();
+          void probePeer(sub);
           send(res, 200, { ...serializePeers(), replaced: result.replaced });
         })
         .catch((err: unknown) => {

@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Real fs for creating temp test files (separate from mocked fs)
-// eslint-disable-next-line @typescript-eslint/consistent-type-imports
+// oxlint-disable-next-line typescript/consistent-type-imports
 const realFs = await vi.importActual<typeof import("node:fs")>("node:fs");
 
 // ── Mocks ───────────────────────────────────────────────────
@@ -717,6 +717,28 @@ describe("loadConfig", () => {
     expect(result.projects).toEqual([]);
   });
 
+  it("starts at most four config evaluations and drains the queue in project order", async () => {
+    const tmpDir = realFs.mkdtempSync(join(tmpdir(), "dev-proxy-test-"));
+    const projects = Array.from({ length: 7 }, (_, i) => join(tmpDir, String(i)));
+    for (const path of projects) {
+      realFs.mkdirSync(path);
+      realFs.writeFileSync(join(path, "dev-proxy.config.mjs"), "export default {};");
+    }
+    fsMock.existsSync.mockImplementation(
+      (p) => p === GLOBAL_CONFIG_PATH || p.endsWith("dev-proxy.config.mjs"),
+    );
+    fsMock.readFileSync.mockReturnValue(JSON.stringify({ projects }));
+
+    try {
+      const pending = loadConfig();
+      const started = fsMock.existsSync.mock.calls.filter(([p]) => p.endsWith(".mjs"));
+      expect((await pending).projects.map((p) => p.path)).toEqual(projects);
+      expect(started).toHaveLength(4);
+    } finally {
+      realFs.rmSync(tmpDir, { recursive: true });
+    }
+  });
+
   it("resolves relative cert/key paths against config dir", async () => {
     const globalConfig = {
       certPath: "certs/dev.pem",
@@ -781,27 +803,40 @@ describe("reloadConfig", () => {
     expect(mod.config.port).toBe(7777);
   });
 
-  it("lets only the newest of overlapping reloads apply", async () => {
+  it("stops active workers and skips queued projects when newer reloads arrive", async () => {
     const tmpDir = realFs.mkdtempSync(join(tmpdir(), "dev-proxy-test-"));
     const configPath = join(tmpDir, "dev-proxy.config.mjs");
+    const marker = join(tmpDir, "status");
     realFs.writeFileSync(
       configPath,
-      "await new Promise(r => setTimeout(r, 200)); export default { routes: {} };",
+      `import { appendFileSync } from "node:fs";
+      appendFileSync(${JSON.stringify(marker)}, "started");
+      await new Promise(r => setTimeout(r, 1500));
+      appendFileSync(${JSON.stringify(marker)}, "finished");
+      export default { routes: {} };`,
     );
+    const projects = [tmpDir, tmpDir, tmpDir, tmpDir, "/queued"];
     const files = new Map([
-      [GLOBAL_CONFIG_PATH, JSON.stringify({ domain: "stale.test", projects: [tmpDir] })],
+      [GLOBAL_CONFIG_PATH, JSON.stringify({ domain: "stale.test", projects })],
     ]);
     fsMock.existsSync.mockImplementation((p: string) => files.has(p) || p === configPath);
     fsMock.readFileSync.mockImplementation((p: string) => files.get(p) ?? "");
 
     try {
-      // A save during a slow evaluation starts a second, faster reload.
       const stale = reloadConfig();
+      await vi.waitFor(() => {
+        expect(realFs.existsSync(marker)).toBe(true);
+      });
+      files.set(GLOBAL_CONFIG_PATH, JSON.stringify({ projects: ["/intermediate"] }));
+      const intermediate = reloadConfig();
       files.set(GLOBAL_CONFIG_PATH, JSON.stringify({ domain: "fresh.test" }));
       await reloadConfig();
       expect(mod.config.domain).toBe("fresh.test");
-      await stale;
+      await Promise.all([stale, intermediate]);
       expect(mod.config.domain).toBe("fresh.test");
+      expect(realFs.readFileSync(marker, "utf-8")).not.toContain("finished");
+      expect(fsMock.existsSync).not.toHaveBeenCalledWith("/queued/dev-proxy.config.mjs");
+      expect(console.error).not.toHaveBeenCalled();
     } finally {
       realFs.rmSync(tmpDir, { recursive: true });
     }

@@ -16,12 +16,13 @@ import { useMouse } from "../hooks/use-mouse.js";
 import {
   buildListHeaderTokens,
   getListDimensions,
+  getScrollOffset,
   type HeaderToken,
   LIST_PADDING_X,
   LIST_RESERVED_LINES,
 } from "../utils/list-layout.js";
 import {
-  useStore,
+  getSnapshot,
   setInspectActive,
   selectNext,
   selectPrev,
@@ -69,19 +70,6 @@ function hitToken(tokens: HeaderToken[], col: number): HeaderToken | null {
     if (i < tokens.length - 1) cursor += 1;
   }
   return null;
-}
-
-function getScrollOffset(
-  total: number,
-  selectedIdx: number,
-  visibleRows: number,
-): number {
-  if (total <= visibleRows) return 0;
-  const safeSelected = Math.max(0, selectedIdx);
-  return Math.max(
-    0,
-    Math.min(safeSelected - Math.floor(visibleRows / 2), total - visibleRows),
-  );
 }
 
 function resolveReplayTarget(
@@ -221,27 +209,12 @@ function InspectView({
   showDetail: boolean;
   noteActivity: () => void;
 }) {
-  const store = useStore();
-
   const chromeRows = 1 + (searchMode ? 1 : 0) + 1;
   const contentSize = {
     rows: Math.max(1, termSize.rows - chromeRows),
     cols: termSize.cols,
   };
   const listDims = getListDimensions(contentSize, showDetail);
-  const headerTokens = buildListHeaderTokens({
-    available: listDims.available,
-    count: store.events.length,
-    followMode: store.followMode,
-    errorsOnly: store.errorsOnly,
-    hideNextStatic: store.hideNextStatic,
-    searchQuery: store.searchQuery,
-  });
-  const scrollOffset = getScrollOffset(
-    store.events.length,
-    store.selectedIndex,
-    listDims.visibleRows,
-  );
 
   useMouse((event) => {
     noteActivity();
@@ -273,8 +246,17 @@ function InspectView({
       const colInInner = event.x - listInnerLeft + 1;
       if (colInInner < 1 || colInInner > listDims.innerWidth) return;
 
+      const store = getSnapshot();
       const listHeaderRow = contentTop + 1;
       if (event.y === listHeaderRow) {
+        const headerTokens = buildListHeaderTokens({
+          available: listDims.innerWidth,
+          count: store.events.length,
+          followMode: store.followMode,
+          errorsOnly: store.errorsOnly,
+          hideNextStatic: store.hideNextStatic,
+          searchQuery: store.searchQuery,
+        });
         const leftLen = tokensLength(headerTokens.left);
         const rightLen = tokensLength(headerTokens.right);
         if (colInInner <= leftLen) {
@@ -294,6 +276,11 @@ function InspectView({
       const listDataStart = contentTop + 1 + LIST_RESERVED_LINES;
       const rowIndex = event.y - listDataStart;
       if (rowIndex >= 0 && rowIndex < listDims.visibleRows) {
+        const scrollOffset = getScrollOffset(
+          store.events.length,
+          store.selectedIndex,
+          listDims.visibleRows,
+        );
         selectByFilteredIndex(scrollOffset + rowIndex);
       }
     } else if (inDetail) {

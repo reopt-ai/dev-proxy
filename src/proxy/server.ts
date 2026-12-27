@@ -29,6 +29,84 @@ const httpsAgent = new https.Agent({
   rejectUnauthorized: false,
 });
 
+// Node keeps destroyed ClientRequests in Agent.requests until a socket frees
+// up. An SSE stream may never free one. Wait here before creating the request
+// so a timeout or disconnect can remove it immediately, even with no deadline.
+const MAX_WAITING_PER_ORIGIN = 256;
+type StartRequest = () => http.ClientRequest;
+type FailRequest = (error: Error, status?: number) => void;
+interface WaitingRequest {
+  start: StartRequest;
+  fail: FailRequest;
+}
+const originPools = new Map<string, OriginPool>();
+
+class OriginPool {
+  active = 0;
+  waiting?: Set<WaitingRequest>;
+
+  constructor(private readonly key: string) {}
+
+  schedule(
+    limit: number,
+    start: StartRequest,
+    fail: FailRequest,
+  ): (() => void) | undefined {
+    if (this.active < limit) {
+      this.run(start, fail);
+      return;
+    }
+    const waiting = (this.waiting ??= new Set());
+    if (waiting.size >= MAX_WAITING_PER_ORIGIN) {
+      fail(new Error("upstream queue full"), 503);
+      return;
+    }
+    const entry = { start, fail };
+    waiting.add(entry);
+    return () => {
+      waiting.delete(entry);
+    };
+  }
+
+  private run(start: StartRequest, fail: FailRequest): void {
+    this.active++;
+    try {
+      start().once("close", this.onClose);
+    } catch (err) {
+      queueMicrotask(this.release);
+      fail(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  private readonly onClose = () => {
+    // Node emits request close just before marking the keep-alive socket free.
+    if (this.waiting?.size) queueMicrotask(this.release);
+    else this.release();
+  };
+
+  private readonly release = () => {
+    this.active--;
+    const next = this.waiting?.values().next().value;
+    if (next) {
+      this.waiting?.delete(next);
+      this.run(next.start, next.fail);
+    } else if (this.active === 0) {
+      originPools.delete(this.key);
+    }
+  };
+}
+
+function poolFor(origin: string): OriginPool {
+  // ws/http and wss/https routes share their respective HTTP agents.
+  const key = origin.startsWith("ws") ? "http" + origin.slice(2) : origin;
+  let pool = originPools.get(key);
+  if (!pool) {
+    pool = new OriginPool(key);
+    originPools.set(key, pool);
+  }
+  return pool;
+}
+
 // Monotonic counter — cheaper than crypto.randomUUID() for a dev tool
 let _nextId = 0;
 function nextId(): string {
@@ -44,9 +122,8 @@ function escapeHtml(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
-// Hop-by-hop headers must not be forwarded by a proxy (RFC 7230 §6.1).
-// Forwarding them can poison the keep-alive agent's pooled connections.
-const HOP_BY_HOP_HEADERS = [
+// Skip hop-by-hop headers (RFC 7230 §6.1) and replace client forwarding headers.
+const OMITTED_HEADERS = new Set([
   "connection",
   "keep-alive",
   "proxy-authenticate",
@@ -55,19 +132,30 @@ const HOP_BY_HOP_HEADERS = [
   "trailer",
   "transfer-encoding",
   "upgrade",
-];
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+]);
 
-/** Remove hop-by-hop headers (and any listed in `Connection`) in place. */
-function stripHopByHopHeaders(headers: http.IncomingHttpHeaders): void {
-  const connection = headers.connection;
-  if (typeof connection === "string") {
+function forwardHeaders(raw: http.IncomingHttpHeaders): http.OutgoingHttpHeaders {
+  // Copy only forwarded fields. Repeated deletes force V8 into dictionary
+  // mode on the common path and would change the inspector's input.
+  const headers: http.OutgoingHttpHeaders = {};
+  for (const key of Object.keys(raw)) {
+    if (!OMITTED_HEADERS.has(key)) headers[key] = raw[key];
+  }
+  const connection = raw.connection;
+  if (connection && connection !== "keep-alive") {
     for (const name of connection.split(",")) {
       const key = name.trim().toLowerCase();
       if (key) Reflect.deleteProperty(headers, key);
     }
   }
-  for (const key of HOP_BY_HOP_HEADERS) Reflect.deleteProperty(headers, key);
+  return headers;
 }
+
+// Idle and unrouted requests still carry all detail fields on the emitter.
+const EMPTY_DETAIL = Object.freeze({});
 
 function worktreeErrorPage(worktree: string, target: URL, error: string): string {
   return `<!DOCTYPE html>
@@ -91,8 +179,9 @@ function parseCookies(header: string | undefined): Record<string, string> {
   if (!header) return {};
   const cookies: Record<string, string> = {};
   for (const pair of header.split(";")) {
-    const [name, ...rest] = pair.split("=");
-    if (name) cookies[name.trim()] = rest.join("=").trim();
+    const equals = pair.indexOf("=");
+    const name = equals === -1 ? pair : pair.slice(0, equals);
+    if (name) cookies[name.trim()] = equals === -1 ? "" : pair.slice(equals + 1).trim();
   }
   return cookies;
 }
@@ -113,7 +202,8 @@ function headersToRecord(
   raw: http.IncomingHttpHeaders | http.OutgoingHttpHeaders,
 ): Record<string, string | string[]> {
   const result: Record<string, string | string[]> = {};
-  for (const [key, value] of Object.entries(raw)) {
+  for (const key of Object.keys(raw)) {
+    const value = raw[key];
     if (value !== undefined) {
       result[key] = value as string | string[];
     }
@@ -141,9 +231,8 @@ function normalizeTargetProtocol(protocol: string): "http:" | "https:" {
 }
 
 function targetPort(target: URL): number {
-  if (target.port) {
-    return Number(target.port);
-  }
+  const port = target.port;
+  if (port) return Number(port);
   return normalizeTargetProtocol(target.protocol) === "https:" ? 443 : 80;
 }
 
@@ -158,18 +247,22 @@ function requestTransport(target: URL): {
 
 function connectToTarget(target: URL, onConnect: () => void): net.Socket | tls.TLSSocket {
   const port = targetPort(target);
+  // URL retains IPv6 brackets, but socket APIs expect the bare address.
+  const host = target.hostname.startsWith("[")
+    ? target.hostname.slice(1, -1)
+    : target.hostname;
   if (normalizeTargetProtocol(target.protocol) === "https:") {
     return tls.connect(
       {
-        host: target.hostname,
+        host,
         port,
-        servername: target.hostname,
+        servername: net.isIP(host) ? undefined : host,
         rejectUnauthorized: false,
       },
       onConnect,
     );
   }
-  return net.connect(port, target.hostname, onConnect);
+  return net.connect(port, host, onConnect);
 }
 
 /** Same budget as the HTTP path: TCP connect and the TLS handshake together. */
@@ -202,10 +295,11 @@ function createRequestHandler(
     // Control API (peer claims) is answered here and never proxied.
     if (handleControl(clientReq, clientRes)) return;
 
-    const { url: target, worktree } = getTarget(clientReq.headers.host ?? "");
+    const raw = clientReq.headers;
+    const host = raw.host ?? "";
+    const { url: target, worktree } = getTarget(host);
     const start = performance.now();
     const id = nextId();
-    const host = clientReq.headers.host ?? "";
 
     // No target resolved — either unregistered worktree or unknown subdomain
     if (!target) {
@@ -221,10 +315,10 @@ function createRequestHandler(
         target: "",
         worktree: worktree ?? undefined,
         error: errorMsg,
-        cookies: {},
-        query: {},
-        requestHeaders: {},
-        responseHeaders: {},
+        cookies: EMPTY_DETAIL,
+        query: EMPTY_DETAIL,
+        requestHeaders: EMPTY_DETAIL,
+        responseHeaders: EMPTY_DETAIL,
       };
       emitter.emit("request", event);
       emitter.emit("request:error", event);
@@ -249,20 +343,15 @@ function createRequestHandler(
       host,
       target: target.origin,
       worktree: worktree ?? undefined,
-      cookies: collectDetail ? parseCookies(clientReq.headers.cookie) : {},
-      query: collectDetail ? parseQuery(clientReq.url) : {},
-      requestHeaders: collectDetail ? headersToRecord(clientReq.headers) : {},
-      responseHeaders: {},
+      cookies: collectDetail ? parseCookies(raw.cookie) : EMPTY_DETAIL,
+      query: collectDetail ? parseQuery(clientReq.url) : EMPTY_DETAIL,
+      requestHeaders: collectDetail ? headersToRecord(raw) : EMPTY_DETAIL,
+      responseHeaders: EMPTY_DETAIL,
     };
 
     emitter.emit("request", event);
 
-    // Strip hop-by-hop and any client-supplied forwarding headers, then set ours
-    const headers = clientReq.headers;
-    stripHopByHopHeaders(headers);
-    delete headers["x-forwarded-for"];
-    delete headers["x-forwarded-host"];
-    delete headers["x-forwarded-proto"];
+    const headers = forwardHeaders(raw);
     headers["x-forwarded-for"] = clientReq.socket.remoteAddress ?? "127.0.0.1";
     headers["x-forwarded-host"] = host;
     headers["x-forwarded-proto"] = proto;
@@ -276,6 +365,8 @@ function createRequestHandler(
     // first one emits and touches clientRes — otherwise a late error fires a
     // second writeHead/end and throws ERR_HTTP_HEADERS_SENT.
     let settled = false;
+    let proxyReq: http.ClientRequest | undefined;
+    let cancelWait: (() => void) | undefined;
     let upstreamResponse: http.IncomingMessage | null = null;
     let deadline: ReturnType<typeof setTimeout> | null = null;
     let timeoutPhase: "connection" | "response headers" | null = null;
@@ -311,11 +402,10 @@ function createRequestHandler(
       }
     };
     const abortUpstream = (err: Error, status = 502) => {
-      // A request in the agent queue emits its destroy error only after a
-      // socket becomes available. Settle the client before waiting on Node.
+      cancelWait?.();
       failUpstream(err, status);
       upstreamResponse?.destroy();
-      proxyReq.destroy(err);
+      proxyReq?.destroy(err);
     };
     const armDeadline = (ms: number, phase: "connection" | "response headers") => {
       clearDeadline();
@@ -327,43 +417,6 @@ function createRequestHandler(
     };
 
     const transport = requestTransport(target);
-    const proxyReq = transport.request(
-      {
-        hostname: target.hostname,
-        port: targetPort(target),
-        path: clientReq.url,
-        method: clientReq.method,
-        headers,
-        agent: transport.agent,
-      },
-      (proxyRes) => {
-        clearDeadline();
-        upstreamResponse = proxyRes;
-        if (settled || clientRes.destroyed) {
-          proxyRes.destroy();
-          return;
-        }
-        // Track response body size, emit once on end
-        let responseSize = 0;
-        proxyRes.on("data", (chunk: Buffer) => {
-          responseSize += chunk.length;
-        });
-        proxyRes.on("end", () => {
-          if (settled) return;
-          settled = true;
-          event.statusCode = proxyRes.statusCode;
-          event.duration = Math.round(performance.now() - start);
-          event.responseHeaders = collectDetail ? headersToRecord(proxyRes.headers) : {};
-          event.responseSize = responseSize;
-          emitter.emit("request:complete", event);
-        });
-        proxyRes.on("error", failUpstream);
-
-        clientRes.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
-        proxyRes.pipe(clientRes);
-      },
-    );
-
     // Register before headers arrive. A cancelled browser request must not
     // occupy an agent slot while an upstream is still compiling or stalled.
     const cancelUpstream = () => {
@@ -375,30 +428,84 @@ function createRequestHandler(
     // without a listener would crash the proxy.
     clientRes.on("error", cancelUpstream);
 
-    // Queue/connect/TLS time is bounded independently of upload time. After
-    // headers arrive there is no deadline, so SSE and streamed downloads live on.
-    if (timeouts.connectMs !== null) armDeadline(timeouts.connectMs, "connection");
-    proxyReq.once("socket", (socket) => {
-      const connected = () => {
-        if (timeoutPhase === "connection") clearDeadline();
-      };
-      if (socket.connecting) {
-        socket.once(
-          socket instanceof tls.TLSSocket ? "secureConnect" : "connect",
-          connected,
-        );
-      } else {
-        connected();
+    const startRequest = () => {
+      cancelWait = undefined;
+      proxyReq = transport.request(
+        {
+          hostname: target.hostname,
+          port: targetPort(target),
+          path: clientReq.url,
+          method: clientReq.method,
+          headers,
+          agent: transport.agent,
+        },
+        (proxyRes) => {
+          clearDeadline();
+          upstreamResponse = proxyRes;
+          if (settled || clientRes.destroyed) {
+            proxyRes.destroy();
+            return;
+          }
+          // Track response body size, emit once on end
+          let responseSize = 0;
+          proxyRes.on("data", (chunk: Buffer) => {
+            responseSize += chunk.length;
+          });
+          proxyRes.on("end", () => {
+            if (settled) return;
+            settled = true;
+            event.statusCode = proxyRes.statusCode;
+            event.duration = Math.round(performance.now() - start);
+            if (collectDetail) event.responseHeaders = headersToRecord(proxyRes.headers);
+            event.responseSize = responseSize;
+            emitter.emit("request:complete", event);
+          });
+          proxyRes.on("error", failUpstream);
+
+          clientRes.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+          proxyRes.pipe(clientRes);
+        },
+      );
+
+      // A reused socket is already connected. For new sockets keep any
+      // existing queue deadline so waiting and connecting share one budget.
+      if (proxyReq.reusedSocket) {
+        clearDeadline();
+      } else if (timeouts.connectMs !== null) {
+        if (!deadline) armDeadline(timeouts.connectMs, "connection");
+        proxyReq.once("socket", (socket) => {
+          const connected = () => {
+            if (timeoutPhase === "connection") clearDeadline();
+          };
+          if (socket.connecting) {
+            socket.once(
+              socket instanceof tls.TLSSocket ? "secureConnect" : "connect",
+              connected,
+            );
+          } else {
+            connected();
+          }
+        });
       }
-    });
-    proxyReq.once("finish", () => {
-      if (!settled && !upstreamResponse && timeouts.responseHeadersMs !== null)
-        armDeadline(timeouts.responseHeadersMs, "response headers");
-    });
+      // Upload time and response streaming (including SSE) have no deadline.
+      proxyReq.once("finish", () => {
+        if (!settled && !upstreamResponse && timeouts.responseHeadersMs !== null)
+          armDeadline(timeouts.responseHeadersMs, "response headers");
+      });
 
-    proxyReq.on("error", failUpstream);
+      proxyReq.on("error", failUpstream);
 
-    clientReq.pipe(proxyReq);
+      clientReq.pipe(proxyReq);
+      return proxyReq;
+    };
+    cancelWait = poolFor(event.target).schedule(
+      transport.agent.maxSockets,
+      startRequest,
+      failUpstream,
+    );
+    if (cancelWait && timeouts.connectMs !== null) {
+      armDeadline(timeouts.connectMs, "connection");
+    }
   };
 }
 
@@ -597,6 +704,12 @@ function watchCerts(
 
 /** Destroy keep-alive agents to close lingering sockets on shutdown. */
 export function destroyAgents(): void {
+  for (const pool of originPools.values()) {
+    if (!pool.waiting) continue;
+    for (const request of pool.waiting)
+      request.fail(new Error("proxy shutting down"), 503);
+    pool.waiting.clear();
+  }
   httpAgent.destroy();
   httpsAgent.destroy();
 }
@@ -664,7 +777,7 @@ function resetNextId(): void {
 export const __testing = {
   reloadCerts,
   escapeHtml,
-  stripHopByHopHeaders,
+  forwardHeaders,
   parseCookies,
   parseQuery,
   headersToRecord,
@@ -673,6 +786,9 @@ export const __testing = {
   targetPort,
   worktreeErrorPage,
   requestTransport,
+  poolFor,
+  originPools,
+  MAX_WAITING_PER_ORIGIN,
   connectToTarget,
   createRequestHandler,
   createUpgradeHandler,

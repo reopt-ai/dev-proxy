@@ -10,15 +10,6 @@ updates:
     commit-message:
       prefix: "build(deps):"
     open-pull-requests-limit: 10
-    ignore:
-      # v10 needs conventional-changelog-writer@9, which semantic-release's
-      # release-notes-generator does not ship yet; v10 breaks the release job.
-      - dependency-name: conventional-changelog-conventionalcommits
-        update-types: ["version-update:semver-major"]
-      # v26 requires Node >=26.13 and beta plugins (npm, commit-analyzer,
-      # release-notes-generator); the release job runs on Node 22.
-      - dependency-name: semantic-release
-        update-types: ["version-update:semver-major"]
     groups:
       npm-minor-patch:
         patterns:

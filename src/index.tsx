@@ -121,13 +121,15 @@ const app = render(<App httpsEnabled={httpsServer !== null} />, {
 // ── Config hot-reload ───────────────────────────────────────
 const configWatchers: ReturnType<typeof watch>[] = [];
 let configDebounce: ReturnType<typeof setTimeout> | null = null;
+let reloadGeneration = 0;
 
 function onConfigChange(): void {
   if (configDebounce) clearTimeout(configDebounce);
   configDebounce = setTimeout(() => {
+    const generation = ++reloadGeneration;
     void reloadConfig()
       .then(() => {
-        rebuildRoutes();
+        if (generation === reloadGeneration && !shuttingDown) rebuildRoutes();
       })
       .catch(() => {
         /* config reload failure is non-fatal */
@@ -230,6 +232,16 @@ function shutdown(code = 0, reason?: string) {
   }
   process.exit(code);
 }
+
+// In raw mode Ink handles Ctrl+C itself, without sending the process SIGINT.
+void app.waitUntilExit().then(
+  () => {
+    shutdown();
+  },
+  (error: unknown) => {
+    shutdown(1, error instanceof Error ? error.message : String(error));
+  },
+);
 
 process.on("SIGINT", () => {
   shutdown(0, "SIGINT");
