@@ -1,7 +1,7 @@
 import { Box, Text } from "ink";
 import { PROXY_PORT, HTTPS_PORT } from "../proxy/routes.js";
 import { useWorktrees } from "../proxy/worktrees.js";
-import { useStore } from "../store.js";
+import { useListWindow } from "../hooks/use-list-window.js";
 import { truncate, palette } from "../utils/format.js";
 
 interface StatusBarProps {
@@ -14,10 +14,10 @@ function Tag({ label, color }: { label: string; color: string }) {
 }
 
 export function StatusBar({ termSize, httpsEnabled }: StatusBarProps) {
-  const { followMode, events, errorsOnly, hideNextStatic, searchQuery, activeWsCount } =
-    useStore();
+  const { followMode, count, errorsOnly, hideNextStatic, searchQuery, activeWsCount } =
+    useListWindow(0);
   const wts = useWorktrees();
-  const wtCount = [...wts.keys()].filter((k) => k !== "main").length;
+  const wtCount = wts.size - Number(wts.has("main"));
   const showFlags = termSize.cols >= 80;
   const showSearch = !!searchQuery && termSize.cols >= 90;
   const showHints = termSize.cols >= 120;
@@ -58,7 +58,7 @@ export function StatusBar({ termSize, httpsEnabled }: StatusBarProps) {
       </Box>
 
       <Box gap={1}>
-        <Text color={palette.dim}>{events.length} REQ</Text>
+        <Text color={palette.dim}>{count} REQ</Text>
         {activeWsCount > 0 && (
           <Text color={palette.ws} bold>
             WS {activeWsCount}

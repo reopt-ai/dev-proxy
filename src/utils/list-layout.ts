@@ -92,3 +92,14 @@ export function buildListHeaderTokens({
 
   return { left, right, showMeta, showFilters };
 }
+
+export function getScrollOffset(
+  total: number,
+  selected: number,
+  visibleRows: number,
+): number {
+  return Math.max(
+    0,
+    Math.min(selected - Math.floor(visibleRows / 2), total - visibleRows),
+  );
+}

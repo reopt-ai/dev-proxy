@@ -17,10 +17,21 @@ pnpm install
 | `pnpm proxy`      | Build and run the proxy                           |
 | `pnpm proxy:src`  | Run directly from source (tsx)                    |
 | `pnpm check`      | Run all checks (typecheck + lint + format + test) |
+| `pnpm run bench`  | Benchmark the built HTTP proxy on loopback        |
 | `pnpm test`       | Run tests                                         |
 | `pnpm test:watch` | Run tests in watch mode                           |
 | `pnpm lint:fix`   | Auto-fix lint issues                              |
 | `pnpm format`     | Format all files                                  |
+
+The build and type check use TypeScript 7. Both `pnpm lint` and `pnpm lint:fix` use Oxlint with type-aware rules enabled in `.oxlintrc.json`. Only the release job needs Node 26.13 or newer.
+
+## Performance checks
+
+Run `pnpm build` first. Then run `pnpm run bench` to compare sequential direct and proxied HTTP p99 latencies, followed by 100,000 proxied requests at concurrency 16. The proxy runs in a separate process with a temporary home directory and the store in standby. The measurements exclude the terminal renderer and TLS.
+
+Use `pnpm run bench --quick` for the CI workload of 10,000 concurrent-phase requests. Both modes verify the response bodies, event limit and drained queues. They fail if post-GC heap growth reaches 8 MiB or the difference between the two p99 latencies reaches 10 ms. Compare repeated runs on the same idle machine for smaller changes.
+
+Use `pnpm run bench --hours 24` for a longer check. After the initial benchmark it sends 500 requests per minute and logs heap usage after GC and process RSS. RSS includes memory retained by the allocator. Review its trend alongside the heap samples.
 
 ## Before Submitting a PR
 
@@ -30,7 +41,7 @@ Run the full check suite:
 pnpm check
 ```
 
-This runs `typecheck`, `eslint`, `prettier --check`, and `vitest` in sequence. All must pass.
+This runs `typecheck`, `oxlint`, `prettier --check`, and `vitest` in sequence. All must pass.
 
 ## Commit Convention
 
@@ -64,7 +75,7 @@ chore: update dependencies
 
 - TypeScript strict mode — no `any`, no implicit returns
 - Prettier for formatting (config in `.prettierrc`)
-- ESLint with `typescript-eslint` strict type-checked (config in `eslint.config.js`)
+- Oxlint with TypeScript, type-aware and React Hooks rules (config in `.oxlintrc.json`)
 - No runtime dependencies beyond `ink` and `react`
 - Comments in English — code, commit messages, and PR descriptions are all in English
 - Comments explain **why**, not what — don't restate the code

@@ -454,6 +454,11 @@ describe("getTarget", () => {
     "studio.test.dev@attacker.invalid",
     "studio.test.dev/path",
     "studio.test.dev:99999",
+    "studio.test.dev:0",
+    "studio.test.dev:65536",
+    "studio.test.dev:000001",
+    "studio.test.dev:",
+    "studio.test.dev:80:80",
     "studio.test.dev:garbage",
   ])("rejects untrusted or malformed Host %s before any routing lookup", (host) => {
     expect(getTarget(host)).toEqual({ url: null, worktree: null, peer: null });
@@ -463,6 +468,14 @@ describe("getTarget", () => {
   it("accepts the configured domain with case folding and a DNS trailing dot", () => {
     expect(getTarget("Studio.Test.Dev.:3000").url?.origin).toBe("http://localhost:4000");
     expect(getTarget("Test.Dev.:3000").url?.origin).toBe("http://localhost:5000");
+  });
+
+  it("uses the first label even for nested hosts and valid boundary ports", () => {
+    for (const port of ["1", "00001", "65535"]) {
+      expect(getTarget(`API.extra.test.dev.:${port}`).url?.origin).toBe(
+        "http://localhost:4001",
+      );
+    }
   });
 
   it("empty worktree prefix falls through to normal routing", () => {
@@ -563,6 +576,19 @@ describe("getRoutesByProject", () => {
 // ── rebuildRoutes ────────────────────────────────────────────
 
 describe("rebuildRoutes", () => {
+  it("switches the trusted suffix when reloading the domain", () => {
+    const previous = mockConfig.domain;
+    try {
+      mockConfig.domain = "New.Test.";
+      rebuildRoutes();
+      expect(getTarget("studio.new.test:3000").url?.origin).toBe("http://localhost:4000");
+      expect(getTarget("studio.test.dev:3000").url).toBeNull();
+    } finally {
+      mockConfig.domain = previous;
+      rebuildRoutes();
+    }
+  });
+
   it("rebuilds routes from current config state", () => {
     // Mutate the mock config to simulate a reload
     mockConfig.projects = [

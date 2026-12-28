@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // ── Mocks ───────────────────────────────────────────────────
 
 const files = new Map<string, string>();
+const writes = vi.fn();
+const connections = vi.fn();
 vi.mock("node:fs", () => ({
   existsSync: (p: string) => files.has(p),
   readFileSync: (p: string) => {
@@ -11,6 +13,7 @@ vi.mock("node:fs", () => ({
     return v;
   },
   writeFileSync: (p: string, data: string) => {
+    writes(p);
     files.set(p, data);
   },
   renameSync: (from: string, to: string) => {
@@ -29,6 +32,7 @@ const reachable = new Map<string, boolean>();
 vi.mock("node:net", () => ({
   default: {
     createConnection: (opts: { host: string; port: number }, onConnect: () => void) => {
+      connections(opts.host);
       const handlers: Record<string, () => void> = {};
       const socket = {
         destroy: vi.fn(),
@@ -58,6 +62,7 @@ const {
   loadPeers,
   getPeerTarget,
   listPeers,
+  probePeer,
   probePeers,
   parsePeerTarget,
   isValidPeerSubdomain,
@@ -68,6 +73,8 @@ const {
 } = peers;
 
 beforeEach(() => {
+  writes.mockClear();
+  connections.mockClear();
   files.clear();
   reachable.clear();
   __testing.reset();
@@ -200,6 +207,40 @@ describe("loadPeers", () => {
 // ── Probing ──────────────────────────────────────────────────
 
 describe("probePeers", () => {
+  it("checks just the new claim and accepts its result across a file watcher reload", async () => {
+    claimPeer("old", "http://old:3001", "b");
+    claimPeer("new", "http://new:3001", "c");
+    reachable.set("http://new:3001", true);
+    const pending = probePeer("new");
+    loadPeers();
+    await pending;
+    await probePeer("missing");
+    expect(connections).toHaveBeenCalledExactlyOnceWith("new");
+    expect(listPeers().get("old")?.status).toBe("unknown");
+    expect(listPeers().get("new")?.status).toBe("ok");
+  });
+
+  it("persists all expired claims in a single write", async () => {
+    claimPeer("a", "http://a:3001", "a");
+    claimPeer("b", "http://b:3001", "b");
+    await probePeers(1_000);
+    writes.mockClear();
+    await probePeers(1_000 + PEER_STALE_MS);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(files.get(PEERS_PATH) ?? "null")).toEqual({});
+  });
+
+  it("discards in-flight results for released or re-claimed targets", async () => {
+    claimPeer("old", "http://a:3001", "a");
+    claimPeer("same", "http://b:3001", "b");
+    const pending = probePeers();
+    releasePeer("old");
+    claimPeer("same", "http://b:3001", "c");
+    await pending;
+    expect(listPeers().has("old")).toBe(false);
+    expect(listPeers().get("same")).toMatchObject({ owner: "c", status: "unknown" });
+  });
+
   it("marks reachable targets ok and unreachable ones unreachable", async () => {
     claimPeer("up", "http://192.168.1.20:3001", "b");
     claimPeer("down", "http://192.168.1.21:3001", "c");

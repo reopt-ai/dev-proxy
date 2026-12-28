@@ -8,7 +8,7 @@
   "forwardPorts": [443, 80],
   "customizations": {
     "vscode": {
-      "extensions": ["dbaeumer.vscode-eslint", "esbenp.prettier-vscode"]
+      "extensions": ["oxc.oxc-vscode", "esbenp.prettier-vscode"]
     }
   }
 }

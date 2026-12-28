@@ -1,6 +1,6 @@
-import { memo, useMemo } from "react";
+import { memo } from "react";
 import { Box, Text } from "ink";
-import { useStore } from "../store.js";
+import { useListWindow } from "../hooks/use-list-window.js";
 import type { SlimEvent } from "../store.js";
 import { exampleOrigin } from "../proxy/routes.js";
 import {
@@ -250,24 +250,17 @@ interface RequestListProps {
 }
 
 export function RequestList({ halfWidth, termSize, active }: RequestListProps) {
-  const { events, selectedIndex, followMode, errorsOnly, hideNextStatic, searchQuery } =
-    useStore();
-
   const { innerWidth, pathW, visibleRows } = getListDimensions(termSize, halfWidth);
-
-  // Auto-scroll: keep selectedIndex visible
-  const scrollOffset = useMemo(() => {
-    if (events.length <= visibleRows) return 0;
-    return Math.max(
-      0,
-      Math.min(selectedIndex - Math.floor(visibleRows / 2), events.length - visibleRows),
-    );
-  }, [events.length, selectedIndex, visibleRows]);
-
-  const visible = useMemo(
-    () => events.slice(scrollOffset, scrollOffset + visibleRows),
-    [events, scrollOffset, visibleRows],
-  );
+  const {
+    visible,
+    count,
+    selectedIndex,
+    scrollOffset,
+    followMode,
+    errorsOnly,
+    hideNextStatic,
+    searchQuery,
+  } = useListWindow(visibleRows);
 
   return (
     <Box
@@ -279,7 +272,7 @@ export function RequestList({ halfWidth, termSize, active }: RequestListProps) {
     >
       <Box flexDirection="column" flexGrow={1} width="100%">
         <ListHeader
-          count={events.length}
+          count={count}
           available={innerWidth}
           followMode={followMode}
           errorsOnly={errorsOnly}
@@ -289,7 +282,7 @@ export function RequestList({ halfWidth, termSize, active }: RequestListProps) {
         <TableHeader pathW={pathW} />
         <Text color={palette.subtle}>{"─".repeat(Math.max(1, innerWidth - 1))}</Text>
 
-        {events.length === 0 ? (
+        {count === 0 ? (
           <EmptyState />
         ) : (
           visible.map((event, i) => (

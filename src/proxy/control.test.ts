@@ -4,13 +4,14 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const claimPeer = vi.fn();
+const probePeer = vi.fn();
 const releasePeer = vi.fn();
 const peers = new Map<string, unknown>();
 vi.mock("./peers.js", () => ({
   claimPeer: (...args: unknown[]) => claimPeer(...args) as unknown,
   releasePeer: (...args: unknown[]) => releasePeer(...args) as unknown,
   listPeers: () => peers,
-  probePeers: () => Promise.resolve(),
+  probePeer: (sub: string) => probePeer(sub) as Promise<void>,
 }));
 const requestPairing = vi.fn();
 const pairingStatus = vi.fn();
@@ -46,6 +47,7 @@ afterAll(() => {
 
 beforeEach(() => {
   claimPeer.mockReset();
+  probePeer.mockReset().mockResolvedValue(undefined);
   releasePeer.mockReset();
   requestPairing.mockReset();
   pairingStatus.mockReset();
@@ -208,6 +210,7 @@ describe("control API", () => {
       body: { target: "http://192.168.1.20:3001", owner: "b" },
     });
     expect(res.status).toBe(200);
+    expect(probePeer).toHaveBeenCalledExactlyOnceWith("studio");
     expect(claimPeer).toHaveBeenCalledWith(
       "studio",
       "http://192.168.1.20:3001",

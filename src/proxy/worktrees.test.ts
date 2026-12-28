@@ -426,8 +426,7 @@ describe("loadRegistry / stopRegistry", () => {
     fsMock.readFileSync.mockReturnValue(JSON.stringify({ worktrees: {} }));
 
     // Create a fake watcher that captures the callback
-    // eslint-disable-next-line @typescript-eslint/no-empty-function
-    let watchCallback: (event: string, filename: string) => void = () => {};
+    let watchCallback: (event: string, filename: string) => void = vi.fn();
     fsMock.watch.mockImplementation(
       (_dir: string, cb: (event: string, filename: string) => void) => {
         watchCallback = cb;

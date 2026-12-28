@@ -162,7 +162,9 @@ export default {
 - Resolution order at runtime: `dev-proxy.config.mjs` → `dev-proxy.config.js` → `.dev-proxy.json` (legacy fallback for both `routes` and `worktreeConfig`)
 - The CLI-managed `worktrees` instance map always lives in `.dev-proxy.worktrees.json`. `worktreeConfig` (if present) belongs in the same `dev-proxy.config.mjs` default export as `routes` — see [Worktree Routing](#worktree-routing).
 
-JS configs are evaluated in a fresh Worker on every load, including their relative imports, and the Worker is then terminated. Export plain data in `routes` and `worktreeConfig`; configuration evaluation must finish within 10 seconds. Module globals and process changes do not persist between reloads.
+JS configs are evaluated in a fresh Worker on every load, including their relative imports, and the Worker is then terminated. Export plain data in `routes` and `worktreeConfig`; configuration evaluation must finish within 10 seconds. Module globals and process changes do not persist between reloads. Up to four project configs run at once. Saving again cancels unfinished evaluations from the previous reload. Project priority still follows registration order.
+
+Each HTTP(S) upstream origin has 64 active request slots and a FIFO queue for 256 more requests. A full queue returns HTTP 503 immediately. Requests that exceed the connection deadline return HTTP 504. Disconnected and timed-out clients leave the queue immediately. This queue does not apply to WebSocket upgrades.
 
 HTTP upstream requests have a queue/connection/TLS deadline (10 seconds) and a response-header deadline after the request body is sent (60 seconds); both are set by `timeouts`. WebSocket upgrades share the connection deadline. Client disconnects release the upstream connection immediately. Upload time is not counted toward the header deadline, and responses such as SSE have no overall duration limit. If the upstream fails after the response has started, the client connection is reset, so a truncated body is never mistaken for a complete one.
 
