@@ -151,7 +151,17 @@ async function main() {
   const hours = Number(values.hours ?? 0);
   assert.ok(Number.isFinite(hours) && hours >= 0);
   const home = mkdtempSync(join(tmpdir(), "dev-proxy-bench-"));
-  const origin = http.createServer((req, res) => res.end(req.url));
+  const origin = http.createServer((req, res) => {
+    // Keep the path check per request without echoing arbitrary URLs.
+    const id = /^\/data\?id=(\d{1,8})$/.exec(req.url ?? "")?.[1];
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (id === undefined) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.end(`/data?id=${Number(id)}`);
+  });
   let child;
   try {
     const port = await listen(origin);
