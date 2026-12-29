@@ -101,6 +101,12 @@ git clone https://github.com/reopt-ai/dev-proxy.git
 cd dev-proxy && pnpm install && pnpm proxy
 ```
 
+### Update notices
+
+When you start `dev-proxy` in an interactive terminal, it checks the public npm registry for a newer stable release in the background. The start and standby screens show the version and the command to run. The command stays in your terminal after you quit. Updates are never installed automatically.
+
+Successful checks are cached for 24 hours in `~/.dev-proxy/update-check.json`. Set `DEV_PROXY_NO_UPDATE_CHECK=1` to disable the check. Subcommands, CI, redirected input or output, and source checkouts skip it.
+
 ## Configuration
 
 Config lives in three files for new setups:

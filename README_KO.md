@@ -95,6 +95,12 @@ git clone https://github.com/reopt-ai/dev-proxy.git
 cd dev-proxy && pnpm install && pnpm proxy
 ```
 
+### 업데이트 알림
+
+터미널에서 `dev-proxy`를 실행하면 백그라운드에서 공개 npm 레지스트리의 최신 안정 버전을 확인합니다. 새 버전이 있으면 시작 화면과 대기 화면에 버전과 업데이트 명령을 표시합니다. 종료 후에도 명령을 복사할 수 있으며, 자동으로 설치하지 않습니다.
+
+조회에 성공하면 결과를 `~/.dev-proxy/update-check.json`에 24시간 캐시합니다. 알림과 조회를 끄려면 `DEV_PROXY_NO_UPDATE_CHECK=1`을 설정하세요. 하위 명령, CI, 입출력 리다이렉션, 소스 체크아웃에서는 조회하지 않습니다.
+
 ## 설정
 
 신규 설정에서는 세 개의 파일을 씁니다:

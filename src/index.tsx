@@ -3,9 +3,11 @@ process.title = "dev-proxy";
 import { watch } from "node:fs";
 import { basename, dirname } from "node:path";
 import { render } from "ink";
+import { watchForUpdates, type UpdateNotice } from "./cli/update-check.js";
 import {
   reloadConfig,
   config,
+  CONFIG_DIR,
   GLOBAL_CONFIG_PATH,
   PROJECT_CONFIG_NAME,
 } from "./proxy/config.js";
@@ -114,8 +116,13 @@ function flushBufferedFrame() {
   _pending = false;
 }
 
-const app = render(<App httpsEnabled={httpsServer !== null} />, {
-  patchConsole: false,
+const httpsEnabled = httpsServer !== null;
+const app = render(<App httpsEnabled={httpsEnabled} />, { patchConsole: false });
+let update: UpdateNotice | null = null;
+const stopUpdates = watchForUpdates(CONFIG_DIR, (notice) => {
+  if (notice?.label === update?.label) return;
+  update = notice;
+  app.rerender(<App httpsEnabled={httpsEnabled} update={update} />);
 });
 
 // ── Config hot-reload ───────────────────────────────────────
@@ -202,6 +209,7 @@ function restoreTerminal() {
 function shutdown(code = 0, reason?: string) {
   if (shuttingDown) return;
   shuttingDown = true;
+  stopUpdates();
 
   for (const w of configWatchers) w.close();
   if (configDebounce) clearTimeout(configDebounce);
@@ -227,6 +235,10 @@ function shutdown(code = 0, reason?: string) {
   // Drain any buffered frame before leaving alternate screen
   flushBufferedFrame();
   restoreTerminal();
+  if (update && code === 0 && process.stderr.isTTY) {
+    // Leave the command available for copying after the alternate screen closes.
+    process.stderr.write(`\n${update.label}\n${update.command}\n`);
+  }
   if (reason) {
     console.error(`[dev-proxy] Shutdown: ${reason} (exit ${code})`);
   }

@@ -1,15 +1,12 @@
-import { createRequire } from "node:module";
 import { Text, render } from "ink";
 import { ExitOnRender } from "../cli/output.js";
-
-const require = createRequire(import.meta.url);
-const pkg = require("../../package.json") as { version: string };
+import { currentVersion } from "../cli/version.js";
 
 function Version() {
   return (
     <Text>
       <ExitOnRender />
-      dev-proxy v{pkg.version}
+      dev-proxy v{currentVersion}
     </Text>
   );
 }
