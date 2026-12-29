@@ -3,6 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import { spawnSync } from "node:child_process";
 import { Box, Text, useInput, useStdout } from "ink";
+import type { UpdateNotice } from "../cli/update-check.js";
 import { Splash } from "./splash.js";
 import { StatusBar } from "./status-bar.js";
 import { RequestList } from "./request-list.js";
@@ -325,7 +326,13 @@ function InspectView({
   );
 }
 
-export function App({ httpsEnabled = false }: { httpsEnabled?: boolean }) {
+export function App({
+  httpsEnabled = false,
+  update,
+}: {
+  httpsEnabled?: boolean;
+  update?: UpdateNotice | null;
+}) {
   const [showSplash, setShowSplash] = useState(true);
   const [inspectMode, setInspectMode] = useState(false);
   const [searchMode, setSearchMode] = useState(false);
@@ -596,7 +603,20 @@ export function App({ httpsEnabled = false }: { httpsEnabled?: boolean }) {
     );
   }
 
-  if (!pairRequest) return view;
+  if (!pairRequest) {
+    if (!update || inspectMode) return view;
+    return (
+      <Box flexDirection="column" flexGrow={1}>
+        {view}
+        <Box flexDirection="column" alignItems="center">
+          <Text color={palette.warning} bold>
+            {update.label}
+          </Text>
+          <Text color={palette.accent}>{update.command}</Text>
+        </Box>
+      </Box>
+    );
+  }
   return (
     <Box flexDirection="column" flexGrow={1}>
       {view}
